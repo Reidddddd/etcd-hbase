@@ -1,8 +1,16 @@
 package io.etcdhbase.server.commit;
 
-import static org.junit.jupiter.api.Assertions.*;
-import static org.mockito.ArgumentMatchers.*;
-import static org.mockito.Mockito.*;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.when;
 
 import io.etcdhbase.core.bytes.ByteKey;
 import io.etcdhbase.core.commit.CompactionOperation;
@@ -21,6 +29,8 @@ import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 
 class PhysicalGcCompletionScanTest {
+  private static final int BUCKETS = 2;
+  private static final int SYSTEM_SHARDS = BUCKETS * Domain.values().length;
   private static final GcCheckpoint.RegistryBinding REGISTRIES = new GcCheckpoint.RegistryBinding(
       bytes(32, 1), bytes(16, 2), bytes(16, 3), bytes(16, 4));
 
@@ -39,7 +49,7 @@ class PhysicalGcCompletionScanTest {
   @Test
   void everyDomainAndBucketNeedsBothTargetBounds() {
     for (var blocked : Domain.values()) {
-      for (int bucket = 0; bucket < 2; bucket++) {
+      for (int bucket = 0; bucket < BUCKETS; bucket++) {
         var fixture = new Fixture();
         int missingBucket = bucket;
         var observed = new HashSet<String>();
@@ -59,12 +69,13 @@ class PhysicalGcCompletionScanTest {
           do { progress = fixture.scan.readNext(target, scope).join(); }
           while (progress == PhysicalCompactionWaiter.Progress.ADVANCED);
           assertEquals(PhysicalCompactionWaiter.Progress.WAITING, progress, blocked + ":" + bucket);
+          observed.clear();
           fixture.completeSystem(observed);
-          for (int shard = 0; shard < 14; shard++) {
-            assertEquals(shard == 13 ? PhysicalCompactionWaiter.Progress.COMPLETE
+          for (int shard = 0; shard < SYSTEM_SHARDS; shard++) {
+            assertEquals(shard == SYSTEM_SHARDS - 1 ? PhysicalCompactionWaiter.Progress.COMPLETE
                 : PhysicalCompactionWaiter.Progress.ADVANCED, fixture.scan.readNext(target, scope).join());
           }
-          assertEquals(14, observed.size());
+          assertEquals(expectedSystemShards(), observed);
         }
       }
     }
@@ -83,7 +94,7 @@ class PhysicalGcCompletionScanTest {
       fixture.scan.readNext(target, scope).join();
       assertEquals(PhysicalCompactionWaiter.Progress.WAITING, fixture.scan.readNext(target, scope).join());
       completion.set(new GcCheckpoint.Completion(0, 0, 1));
-      for (int shard = 0; shard < 13; shard++) fixture.scan.readNext(target, scope).join();
+      for (int shard = 0; shard < SYSTEM_SHARDS - 1; shard++) fixture.scan.readNext(target, scope).join();
       assertEquals(PhysicalCompactionWaiter.Progress.COMPLETE, fixture.scan.readNext(target, scope).join());
     }
   }
@@ -116,7 +127,7 @@ class PhysicalGcCompletionScanTest {
     fixture.completeSystem(new HashSet<>());
     try (var scope = RequestScope.withoutDeadline()) {
       var target = target(10, 20);
-      for (int shard = 0; shard < 15; shard++) {
+      for (int shard = 0; shard < BUCKETS + SYSTEM_SHARDS - 1; shard++) {
         assertEquals(PhysicalCompactionWaiter.Progress.ADVANCED, fixture.scan.readNext(target, scope).join());
       }
       assertEquals(PhysicalCompactionWaiter.Progress.COMPLETE, fixture.scan.readNext(target, scope).join());
@@ -140,10 +151,18 @@ class PhysicalGcCompletionScanTest {
     }
   }
 
+  private static java.util.Set<String> expectedSystemShards() {
+    var expected = new HashSet<String>();
+    for (var domain : Domain.values()) {
+      for (int bucket = 0; bucket < BUCKETS; bucket++) expected.add(domain + ":" + bucket);
+    }
+    return expected;
+  }
+
   private static final class Fixture {
     final HistoryGcCheckpointStore history = mock(HistoryGcCheckpointStore.class);
     final GcCheckpointStore system = mock(GcCheckpointStore.class);
-    final PhysicalGcCompletionScan scan = new PhysicalGcCompletionScan("group", history, system, REGISTRIES, 2);
+    final PhysicalGcCompletionScan scan = new PhysicalGcCompletionScan("group", history, system, REGISTRIES, BUCKETS);
 
     Fixture() {
       var receipt = mock(HistoryGcCheckpoint.class);
