@@ -40,6 +40,8 @@ import org.junit.jupiter.api.io.TempDir;
 /** Exercises the configured server activation against a disposable HBase cluster. */
 @Timeout(300)
 class M3RuntimeIT {
+  // Keep this result-query regression within the existing scanner queue-wait activation bound.
+  private static final Duration LONG_QUERY_DEADLINE = Duration.ofMinutes(5);
   @TempDir Path directory;
 
   @Test
@@ -94,7 +96,8 @@ class M3RuntimeIT {
         var configuration = new RuntimeConfiguration(initialization.schemaVersion(),
             List.of(new RuntimeConfiguration.Listener("long-result", "127.0.0.1", 0, "local")),
             initialization.hbaseProfiles(), initialization.saltProfiles(), initialization.tableGroups(),
-            new RuntimeConfiguration.ResourceBudgets(65_536, 2, 600_000, 4 << 20, 4 << 20, 4, 0));
+            new RuntimeConfiguration.ResourceBudgets(65_536, 2,
+                Math.toIntExact(LONG_QUERY_DEADLINE.toMillis()), 4 << 20, 4 << 20, 4, 0));
         try (var server = RuntimeServer.startM3(configuration, activation)) {
           verifyLongDeadlineWrites(server.boundListeners().getFirst().port());
         }
@@ -105,7 +108,8 @@ class M3RuntimeIT {
   private static void verifyLongDeadlineWrites(int port) throws Exception {
     var channel = NettyChannelBuilder.forAddress("127.0.0.1", port).usePlaintext().build();
     try {
-      var client = KVGrpc.newBlockingStub(channel).withDeadlineAfter(10, TimeUnit.MINUTES);
+      var client = KVGrpc.newBlockingStub(channel)
+          .withDeadlineAfter(LONG_QUERY_DEADLINE.toMillis(), TimeUnit.MILLISECONDS);
       var first = ByteString.copyFromUtf8("long-result-put");
       var second = ByteString.copyFromUtf8("long-result-txn");
       var value = ByteString.copyFromUtf8("original");

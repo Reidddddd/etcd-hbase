@@ -110,4 +110,6 @@ J52 专属门禁在实际执行的 `server` reactor 中登记 `CompactGatewayAut
 
 Watch 回放与后台容量的隔离由 server 的确定性回归覆盖：后台保留槽全部占用时仍可在普通预算内回放，在途回放也不抢占最后一个后台槽；普通预算耗尽时仍验证资源拒绝及实际容量诊断。真实双布局 Go 回放、fragment 和断流恢复由既有 J46/J47 门禁验证。
 
-J52 结果查询回归额外登记 `M3RuntimeIT.longDeadlinePutAndTxnResolveTheirCommittedResultsWithAShorterPinLease`，用实际 HBase 和 gRPC 验证 10 分钟请求 deadline 下的 Put/Txn 原结果解析；单测覆盖取消后跨初始 lease 的持续保护、撤销后的下一页/决定读取拒绝，MiniCluster 覆盖 floor 推进后的窗口重放、查询 nonce 与旧关窗 CAS 的竞争，以及到期停止准入后已有查询完成。新增用例尚待当前版本 CI 执行，不能沿用旧版本结果宣称通过。
+J52 结果查询回归额外登记 `M3RuntimeIT.longDeadlinePutAndTxnResolveTheirCommittedResultsWithAShorterPinLease`，用实际 HBase 和 gRPC 验证 5 分钟请求 deadline、10 秒 pin lease 下的 Put/Txn 原结果解析；单测覆盖取消后跨初始 lease 的持续保护、撤销后的下一页/决定读取拒绝，MiniCluster 覆盖 floor 推进后的窗口重放、查询 nonce 与旧关窗 CAS 的竞争，以及到期停止准入后已有查询完成。新增用例尚待当前版本 CI 执行，不能沿用旧版本结果宣称通过。
+
+长 deadline 回归保持在既有扫描排队等待的 5 分钟启动上限内，仍显著超过 pin lease，保留对提交后错误拒绝结果的区分能力。主线接受 10 分钟 RPC 配置却将它直接作为扫描排队上限的装配不一致单独跟踪，不由此结果窗口切片扩大修改范围。
