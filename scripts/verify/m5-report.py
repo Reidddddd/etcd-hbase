@@ -531,6 +531,7 @@ J52_REQUIRED_TESTS = {
         'publicStoreApiCannotBypassTheClosureDecision',
     },
     ('hbase', 'surefire', 'io.etcdhbase.hbase.storage.HBaseSystemRecordClosureTest'): {
+        'auxiliaryPayloadUsesPreparationRevisionEvenWhenItsSequenceIsOld',
         'orphanProofBeyondTheRowBudgetResumesAcrossWorkerRecreation',
         'retiredTargetAfterALostCheckpointCasDiscardsItsSavedProof',
         'auxiliaryDirectoryAndPageProtectTheirActualChildren',

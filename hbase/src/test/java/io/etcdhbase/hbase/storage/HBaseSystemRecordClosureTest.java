@@ -55,6 +55,42 @@ class HBaseSystemRecordClosureTest {
   private static final ByteKey DIGEST = ByteKey.copyOf(new byte[32]);
 
   @Test
+  void auxiliaryPayloadUsesPreparationRevisionEvenWhenItsSequenceIsOld() {
+    for (boolean rootPresent : new boolean[] {true, false}) {
+      try (var scope = RequestScope.withTimeout(Duration.ofMinutes(1))) {
+        var records = mock(SystemRecordStore.class);
+        var retirement = mock(HBaseSystemRecordStore.class);
+        var transaction = TransactionId.create();
+        var payload = PreparedAuxiliaryRecord.create(transaction, 1, 1, 0,
+            SystemRecordType.LEASE_RESULT, ByteKey.copyOf(new byte[16]), key(5));
+        var target = new SystemRecordEntry(payload.systemIdentity(), ByteKey.copyOf(ManifestMessages.encode(payload)));
+        var root = ManifestRoot.create(transaction, 1, 1, 20, 0, 0, Optional.empty());
+        stubEmptyScans(records, scope);
+        when(records.scanBucket(eq(SystemRecordType.AUXILIARY), eq(0), any(), anyInt(), anyLong(), eq(scope)))
+            .thenReturn(CompletableFuture.completedFuture(page(target)));
+        when(records.read(SystemRecordType.MANIFEST, root.systemIdentity(), scope)).thenReturn(
+            CompletableFuture.completedFuture(rootPresent
+                ? Optional.of(ByteKey.copyOf(ManifestMessages.encode(root))) : Optional.empty()));
+        if (!rootPresent) {
+          var binding = InvocationBinding.begin(InvocationId.create(), DIGEST, DIGEST, transaction, 1, 1, 20);
+          when(records.scanBucket(eq(SystemRecordType.INVOCATION), eq(0), any(), anyInt(), anyLong(), eq(scope)))
+              .thenReturn(CompletableFuture.completedFuture(page(new SystemRecordEntry(
+                  ByteKey.copyOf(binding.invocationId().bytes()), ByteKey.copyOf(InvocationMessages.encode(binding))))));
+        }
+        when(retirement.retire(any(), any(), any(), any(), any(), eq(scope))).thenReturn(
+            CompletableFuture.completedFuture(new SystemRecordRetirement.Outcome(true, false, 0)));
+        var result = closure(records, retirement, DIGEST, 1).collect(SystemRecordClosure.Domain.AUXILIARY,
+            0, Optional.empty(), 16, permit(scope), scope).join();
+        assertTrue(result.exhausted());
+        assertEquals(1, result.examined());
+        assertEquals(0, result.pending());
+        assertEquals(0, result.retired());
+        org.mockito.Mockito.verifyNoInteractions(retirement);
+      }
+    }
+  }
+
+  @Test
   void orphanProofBeyondTheRowBudgetResumesAcrossWorkerRecreation() {
     try (var scope = RequestScope.withTimeout(Duration.ofMinutes(1))) {
       var records = mock(SystemRecordStore.class);
@@ -153,6 +189,8 @@ class HBaseSystemRecordClosureTest {
           ByteKey.copyOf(ManifestMessages.encode(auxiliary)));
       assertTrue(target.value().length() > PreparedAuxiliaryRecord.MAX_PAYLOAD_BYTES);
       stubEmptyScans(records, scope);
+      when(records.read(eq(SystemRecordType.MANIFEST), any(), eq(scope)))
+          .thenReturn(CompletableFuture.completedFuture(Optional.empty()));
       when(records.scanBucket(eq(SystemRecordType.AUXILIARY), eq(0), any(), anyInt(), anyLong(), eq(scope)))
           .thenAnswer(call -> {
             long bytes = call.getArgument(4);

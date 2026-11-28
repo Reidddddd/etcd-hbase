@@ -314,7 +314,8 @@
         "terminalPreparedCountersRemainAtTheNonRetireableUpperBound",
         "metadataOnlyDecisionStaysOutsideThePreviousWindowAndCollectsAfterItsReferencesDrain",
         "malformedRecordAfterACompletedPrefixStillAbortsThePage",
-        "resultPageChecksOnlyItsCanonicalDirectoryAndRejectsDifferentOrMalformedPreparations"
+        "resultPageChecksOnlyItsCanonicalDirectoryAndRejectsDifferentOrMalformedPreparations",
+        "auxiliaryPayloadUsesPreparationRevisionEvenWhenItsSequenceIsOld"
       ]
     },
     {

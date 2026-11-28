@@ -59,7 +59,9 @@ final class ClosureReferenceProof {
   CompletableFuture<SystemRecordGcTarget> bounds(SystemRecordGcTarget decoded, RequestScope scope) {
     if (stage > ProofStage.TARGET.ordinal()) return CompletableFuture.completedFuture(
         new SystemRecordGcTarget(decoded.transaction(), revision, sequence));
-    if (decoded.revision() != 0 || decoded.sequence() != 0) return remember(decoded);
+    // Auxiliary records carry sequence but no KV revision. Their directories and payloads
+    // must share the preparation bounds, or retained parents create false old obligations.
+    if (decoded.transaction().isEmpty() || decoded.revision() != 0) return remember(decoded);
     var transaction = decoded.transaction().orElseThrow();
     var root = ByteKey.copyOf(ByteBuffer.allocate(17).put(transaction.bytes())
         .put(ManifestRecordFormat.MANIFEST_ROOT).array());

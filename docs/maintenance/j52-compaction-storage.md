@@ -71,7 +71,7 @@ NATIVE 同样保留基线和更高版本。删除明确 timestamp 的 `m/v/f`，
 
 证明游标包含目标身份与值摘要、源域阶段、源 bucket、最后完整检查的源身份和已确认的 revision/sequence 下界。外层游标停在尚未处理完的目标之前；单页证明最多使用 4096 次扫描、32768 个物理行和 64 MiB 已解码记录字节，并为 lookahead 及完整下一次扫描留出额度。每次源扫描最多 1024 行、16 MiB；辅助记录外层页也允许 16 MiB，以容纳 8 MiB payload 之外的 envelope。证明进度沿用页级 producer/清理排空后的 checkpoint CAS 和同一 owner fencing，不另建永久状态。相同冻结计划的接管在完整重新 fence 后继续源游标，新操作或新 sweep 清空证明进度。目标已退休而上次 checkpoint CAS 未确认时，先强读确认缺失，再丢弃旧证明；损坏不能按缺失处理。
 
-检查点分别保存本轮累计 `pendingRecords` 和最近一次已完成的 revision、sequence、generation。冻结边界内仍受精确保护或存活引用约束、窗口尚未关闭，以及退休条件未命中的记录均计为 pending；冻结边界之外的较新记录合法保留，不计 pending。manifest 子页没有独立计数，使用同事务 root 或永久 invocation 的计数判断范围；两者都不存在时按保守下界处理，并继续核对全部存活引用。尚未决出的 PREPARING/SEALED 不会因扫描结束变成已完成，陈旧准备的后续处理仍属于 J53。
+检查点分别保存本轮累计 `pendingRecords` 和最近一次已完成的 revision、sequence、generation。冻结边界内仍受精确保护或存活引用约束、窗口尚未关闭，以及退休条件未命中的记录均计为 pending；冻结边界之外的较新记录合法保留，不计 pending。manifest 子页和未携带 KV revision 的辅助正文统一使用同事务 root 或永久 invocation 的准备计数判断范围；辅助正文自身的 sequence 不会使仍处于较新 KV 范围的父目录和正文被拆成不同回收义务。两者都不存在时按保守下界处理，并继续核对全部存活引用。尚未决出的 PREPARING/SEALED 不会因扫描结束变成已完成，陈旧准备的后续处理仍属于 J53。
 
 只有 `SCANNING` 到达 EOF 且整轮 pending 为零，才写入正 generation 的完成回执；前页 pending 不会被后页的空 EOF 清除。未完成 sweep 的接管保留累计 pending，重扫才清零；既有完成回执在重扫、较强 Compact 和 owner 接管期间保留。每条回执表示该物理身份下已完成的单调下界，消费方须核对冻结目标及全部域/bucket、profile、注册表和拓扑，不能拿当前逻辑边界或单个域的 EOF 替代其余证明；跨域组合由 J52.2c 接入。初始 `0/0/0` 不证明 `Compact(0)` 已完成。域之间存在引用链时，需要多轮 sweep 逐步解除依赖，再确认每个域和 bucket。
 
