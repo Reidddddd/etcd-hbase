@@ -530,7 +530,9 @@
       "methods": [
         "physicalRpcWaitsForAnOldPinThenConfirmsEveryEligibleVersionInBothLayouts",
         "cancelledPhysicalRpcResumesAfterOwnerProcessDeathAndLogicalOnlyRegistration",
-        "zeroRevisionOnANonemptyTablePersistsCompletionWithoutBusinessScansInBothLayouts"
+        "zeroRevisionOnANonemptyTablePersistsCompletionWithoutBusinessScansInBothLayouts",
+        "eventProtectionKeepsPhysicalRpcWaitingAfterKvCompletionInBothLayouts",
+        "kvOnlyRuntimeCannotReportFullPhysicalCompletion"
       ]
     },
     {
@@ -639,6 +641,28 @@
       "class": "io.etcdhbase.hbase.codec.InvocationMessagesTest",
       "methods": [
         "queryFenceAndClosingStateRoundTripAndMalformedNonceIsRejected"
+      ]
+    },
+    {
+      "module": "server",
+      "kind": "surefire",
+      "class": "io.etcdhbase.server.commit.PhysicalGcCompletionScanTest",
+      "methods": [
+        "kvCompletionAloneCannotCompleteAnySystemDomain",
+        "everyDomainAndBucketNeedsBothTargetBounds",
+        "eofAndDefaultZeroBoundsAreNotCompletionReceipts",
+        "profileRegistriesNamespaceAndTopologyCannotTransferCompletion",
+        "durableOlderReceiptSurvivesANewerPendingSweepAndOwnerTakeover",
+        "storageFailureAndForeignTargetCannotBecomeCompletion"
+      ]
+    },
+    {
+      "module": "server",
+      "kind": "surefire",
+      "class": "io.etcdhbase.server.commit.LeaseExpiryWorkerTest",
+      "methods": [
+        "completedEmptyWindowWaitsForTheIdleIntervalBeforePublishingAgain",
+        "cleanupExecutorRejectionStillWaitsForPhysicalProducerDrain"
       ]
     }
   ]
