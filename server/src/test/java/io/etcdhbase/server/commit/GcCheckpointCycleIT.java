@@ -141,13 +141,19 @@ class GcCheckpointCycleIT {
     return true;
   }
 
-  private static boolean eventBucketsComplete(String group, GcCheckpointStore checkpoints,
-      RequestScope scope, long revision, long sequence) {
+  private static java.util.concurrent.CompletableFuture<Boolean> eventBucketsComplete(
+      String group, GcCheckpointStore checkpoints, RequestScope scope, long revision, long sequence) {
+    java.util.concurrent.CompletableFuture<Boolean> complete =
+        java.util.concurrent.CompletableFuture.completedFuture(true);
     for (int bucket = 0; bucket < 2; bucket++) {
-      if (checkpoints.read(group, SystemRecordClosure.Domain.EVENT, bucket, scope).join()
-          .filter(checkpoint -> checkpoint.completion().covers(revision, sequence)).isEmpty()) return false;
+      int currentBucket = bucket;
+      complete = complete.thenCompose(previous -> previous
+          ? checkpoints.read(group, SystemRecordClosure.Domain.EVENT, currentBucket, scope)
+              .thenApply(found -> found.filter(checkpoint ->
+                  checkpoint.completion().covers(revision, sequence)).isPresent())
+          : java.util.concurrent.CompletableFuture.completedFuture(false));
     }
-    return true;
+    return complete;
   }
 
   @Test
@@ -201,10 +207,11 @@ class GcCheckpointCycleIT {
         if (boundary.getCount() == 0) {
           return java.util.concurrent.CompletableFuture.completedFuture(GcCheckpointWorker.Outcome.IDLE);
         }
-        return first.run(scope).thenApply(outcome -> {
-          if (eventBucketsComplete(environment.group(), checkpoints, fixtureScope, 4, 4)) boundary.countDown();
-          return outcome;
-        });
+        return first.run(scope).thenCompose(outcome ->
+            eventBucketsComplete(environment.group(), checkpoints, scope, 4, 4).thenApply(complete -> {
+              if (complete) boundary.countDown();
+              return outcome;
+            }));
       }, metrics);
       try {
         worker.start();
@@ -236,7 +243,7 @@ class GcCheckpointCycleIT {
       var restarted = cycle(environment, checkpoints, budgets, metrics);
       // Each EVENT bucket has two fence pages and two collection pages; all other shards are empty.
       int maximumRestartPages = SystemRecordClosure.Domain.values().length * 2 * 4;
-      runUntil(restarted, () -> eventBucketsComplete(environment.group(), checkpoints, fixtureScope, 16, 20),
+      runUntil(restarted, () -> eventBucketsComplete(environment.group(), checkpoints, fixtureScope, 16, 20).join(),
           maximumRestartPages);
       for (var event : events) {
         assertTrue(records.read(SystemRecordType.EVENT, event.systemIdentity(), fixtureScope).join().isEmpty());
