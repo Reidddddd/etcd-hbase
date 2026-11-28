@@ -502,4 +502,102 @@ class HBaseSystemRecordClosureTest {
   }
 
   private static ByteKey key(int value) { return ByteKey.copyOf(new byte[] {(byte) value}); }
+  @Test
+  void resultPageChecksOnlyItsCanonicalDirectoryAndRejectsDifferentOrMalformedPreparations() {
+    for (int state = 0; state < 4; state++) {
+      try (var scope = RequestScope.withTimeout(Duration.ofMinutes(1))) {
+        var records = mock(SystemRecordStore.class);
+        var retirement = mock(HBaseSystemRecordStore.class);
+        var identity = new ResultIdentity(InvocationId.create(), TransactionId.create(), DIGEST, DIGEST, 1, 0, 1);
+        var page = new ResultPage(identity, 0, new byte[] {1});
+        var target = new SystemRecordEntry(page.systemIdentity(), ByteKey.copyOf(ResultMessages.encode(page)));
+        var different = new ResultIdentity(InvocationId.create(), identity.transactionId(), DIGEST, DIGEST, 1, 0, 1);
+        var directoryIdentity = state == 2 ? different : identity;
+        var directory = ResultDirectory.create(directoryIdentity,
+            List.of(ResultPageReference.from(new ResultPage(directoryIdentity, 0, new byte[] {1}))));
+        stubEmptyScans(records, scope);
+        when(records.scanBucket(eq(SystemRecordType.RESULT), eq(0), any(), anyInt(), anyLong(), eq(scope)))
+            .thenReturn(CompletableFuture.completedFuture(page(target)));
+        when(records.read(SystemRecordType.RESULT, directory.systemIdentity(), scope)).thenReturn(
+            CompletableFuture.completedFuture(state == 1 ? Optional.empty()
+                : Optional.of(state == 3 ? key(9) : ByteKey.copyOf(ResultMessages.encode(directory)))));
+        when(retirement.retire(any(), any(), any(), any(), any(), eq(scope)))
+            .thenReturn(CompletableFuture.completedFuture(new SystemRecordRetirement.Outcome(true, false, 0)));
+        var collected = closure(records, retirement, DIGEST, 1)
+            .collect(SystemRecordClosure.Domain.RESULT, 0, Optional.empty(), 64, permit(scope), scope);
+        if (state >= 2) {
+          org.junit.jupiter.api.Assertions.assertThrows(java.util.concurrent.CompletionException.class, collected::join);
+          org.mockito.Mockito.verifyNoInteractions(retirement);
+        } else {
+          var result = collected.join();
+          assertEquals(state == 0 ? 1 : 0, result.pending());
+          assertEquals(state == 1 ? 1 : 0, result.retired());
+        }
+        org.mockito.Mockito.verify(records, org.mockito.Mockito.never()).scanBucket(
+            eq(SystemRecordType.RESULT), anyInt(), any(), eq(1024), anyLong(), any());
+      }
+    }
+  }
+
+  @Test
+  void malformedRecordAfterACompletedPrefixStillAbortsThePage() {
+    try (var scope = RequestScope.withTimeout(Duration.ofMinutes(1))) {
+      var records = mock(SystemRecordStore.class);
+      var retirement = mock(HBaseSystemRecordStore.class);
+      var first = candidateEntry();
+      var malformed = new SystemRecordEntry(key(8), key(9));
+      stubEmptyScans(records, scope);
+      when(records.scanBucket(eq(SystemRecordType.CANDIDATE), eq(0), any(), anyInt(), anyLong(), eq(scope)))
+          .thenReturn(CompletableFuture.completedFuture(new SystemRecordPage(List.of(first, malformed),
+              Optional.of(malformed.identity()), true, 1024)));
+      when(retirement.retire(any(), any(), any(), any(), any(), eq(scope)))
+          .thenReturn(CompletableFuture.completedFuture(new SystemRecordRetirement.Outcome(true, false, 0)));
+      var closure = closure(records, retirement, DIGEST, 1);
+      org.junit.jupiter.api.Assertions.assertThrows(java.util.concurrent.CompletionException.class,
+          () -> closure.collect(SystemRecordClosure.Domain.CANDIDATE, 0, Optional.empty(), 64, permit(scope), scope).join());
+      org.mockito.Mockito.verify(retirement).retire(any(), eq(first.identity()), any(), any(), any(), any());
+    }
+  }
+
+  @Test
+  void metadataOnlyDecisionStaysOutsideThePreviousWindowAndCollectsAfterItsReferencesDrain() {
+    try (var scope = RequestScope.withTimeout(Duration.ofMinutes(1))) {
+      var records = mock(SystemRecordStore.class);
+      var retirement = mock(HBaseSystemRecordStore.class);
+      var binding = InvocationBinding.begin(InvocationId.create(), DIGEST, DIGEST,
+          TransactionId.create(), 1, 4, 9);
+      var decision = new CommitDecision(binding.transactionId(), binding.invocationId(),
+          5, 9, 9, key(1), DIGEST, false);
+      var target = new SystemRecordEntry(ByteKey.copyOf(ByteBuffer.allocate(8).putLong(5).array()),
+          ByteKey.copyOf(CommitDecisionMessages.encode(decision)));
+      stubEmptyScans(records, scope);
+      when(records.scanBucket(eq(SystemRecordType.DECISION), eq(0), any(), anyInt(), anyLong(), eq(scope)))
+          .thenReturn(CompletableFuture.completedFuture(page(target)));
+      when(records.scanBucket(eq(SystemRecordType.INVOCATION), eq(0), any(), anyInt(), anyLong(), eq(scope)))
+          .thenReturn(CompletableFuture.completedFuture(page(new SystemRecordEntry(
+              ByteKey.copyOf(binding.invocationId().bytes()), ByteKey.copyOf(InvocationMessages.encode(binding))))));
+      var closure = closure(records, retirement, DIGEST, 1);
+      var permit = permit(scope);
+      var previous = closure.collect(SystemRecordClosure.Domain.DECISION, 0, Optional.empty(), 16, permit, scope).join();
+      assertEquals(0, previous.pending());
+      assertEquals(0, previous.retired());
+      org.mockito.Mockito.verifyNoInteractions(retirement);
+      when(permit.safeRevision()).thenReturn(11L);
+      assertEquals(1, closure.collect(SystemRecordClosure.Domain.DECISION, 0, Optional.empty(), 16,
+          permit, scope).join().pending());
+      when(records.scanBucket(eq(SystemRecordType.INVOCATION), eq(0), any(), anyInt(), anyLong(), eq(scope)))
+          .thenReturn(CompletableFuture.completedFuture(empty()));
+      when(retirement.retire(any(), any(), any(), any(), any(), eq(scope)))
+          .thenReturn(CompletableFuture.completedFuture(new SystemRecordRetirement.Outcome(true, false, 0)));
+      var drained = closure.collect(SystemRecordClosure.Domain.DECISION, 0, Optional.empty(), 16, permit, scope).join();
+      assertEquals(0, drained.pending());
+      assertEquals(1, drained.retired());
+    }
+  }
+
+  private static SystemRecordEntry candidateEntry() {
+    var candidate = new PreparedCandidate(TransactionId.create(), 1, 0, 1, storedValue());
+    return new SystemRecordEntry(candidate.systemIdentity(), ByteKey.copyOf(ManifestMessages.encode(candidate)));
+  }
+
 }

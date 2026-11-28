@@ -1,6 +1,7 @@
 package io.etcdhbase.hbase.storage;
 
 import io.etcdhbase.core.bytes.ByteKey;
+import io.etcdhbase.core.commit.ResultDirectory;
 import io.etcdhbase.core.commit.InvocationBinding;
 import io.etcdhbase.core.commit.ManifestRecordFormat;
 import io.etcdhbase.core.commit.SystemRecordClosure.Domain;
@@ -15,6 +16,7 @@ import io.etcdhbase.core.request.RequestScope;
 import io.etcdhbase.hbase.codec.CommitDecisionMessages;
 import io.etcdhbase.hbase.codec.EventRevisionIndexMessages;
 import io.etcdhbase.hbase.codec.InvocationMessages;
+import io.etcdhbase.hbase.codec.ResultMessages;
 import java.nio.ByteBuffer;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -97,6 +99,7 @@ final class ClosureReferenceProof {
   }
 
   private CompletableFuture<Boolean> indexEdges(Domain domain, RequestScope scope) {
+    if (domain != Domain.DECISION && domain != Domain.MANIFEST) return manifestEdges(domain, scope);
     return exists(ProofStage.INDEX, entry -> {
       var index = EventRevisionIndexMessages.decode(entry.value().bytes());
       SystemRecordGcTarget.requireSequenceIdentity(entry.identity(), index.decision().revision());
@@ -110,14 +113,30 @@ final class ClosureReferenceProof {
   }
 
   private CompletableFuture<Boolean> manifestEdges(Domain domain, RequestScope scope) {
+    if (domain == Domain.DECISION || domain == Domain.EVENT_INDEX) return auxiliaryEdges(domain, scope);
     return exists(ProofStage.MANIFEST, entry -> SystemRecordReferences.manifestReferences(
         entry, domain.recordType(), target.identity()), scope).thenCompose(found -> {
           if (found) return yes();
-          var results = domain == Domain.RESULT ? exists(ProofStage.RESULT,
-              entry -> SystemRecordReferences.resultReferences(entry, target.identity()), scope)
-              : CompletableFuture.completedFuture(false);
+          boolean resultPage = domain == Domain.RESULT
+              && target.identity().bytes()[16] == ManifestRecordFormat.RESULT_PAGE;
+          var results = resultPage ? resultDirectoryReferences(scope) : CompletableFuture.completedFuture(false);
           return results.thenCompose(referenced -> referenced ? yes() : auxiliaryEdges(domain, scope));
         });
+  }
+
+  private CompletableFuture<Boolean> resultDirectoryReferences(RequestScope scope) {
+    var page = ResultMessages.decodePage(target.value().bytes());
+    var identity = ResultDirectory.systemIdentity(page.identity());
+    // Result directories can only name ordered pages of their own exact preparation identity.
+    return records.read(SystemRecordType.RESULT, identity, scope).thenApply(found -> {
+      if (found.isEmpty()) return false;
+      var directory = ResultMessages.decodeDirectory(found.orElseThrow().bytes());
+      SystemRecordReferences.requireIdentity(identity, directory.systemIdentity());
+      if (!directory.identity().equals(page.identity())) {
+        throw new IllegalArgumentException("result directory differs from its page preparation");
+      }
+      return page.index() < directory.pages().size();
+    });
   }
 
   private CompletableFuture<Boolean> auxiliaryEdges(Domain domain, RequestScope scope) {

@@ -97,6 +97,19 @@ class M5ReportTest(unittest.TestCase):
         (artifact / "run.json").write_text(
             json.dumps(run, ensure_ascii=False), encoding="utf-8")
 
+    def test_j52_cannot_omit_a_real_backend_adapter_or_completion_scenario(self) -> None:
+        repo = Path(__file__).parents[2]
+        path = repo / "testkit/cases/m5/J52.json"
+        original = json.loads(path.read_text(encoding="utf-8"))
+        for field in ("backend_adapters", "scenarios"):
+            for omitted in original[field]:
+                task = json.loads(json.dumps(original))
+                task[field].remove(omitted)
+                with self.subTest(field=field, missing=omitted):
+                    with self.assertRaises(m5_report.ReportError):
+                        m5_report._validate_task(task, path, repo)
+
+
     def test_registry_uses_repository_root_for_maven_profiles(self) -> None:
         registered = m5_report._validate_registry(self.registry)
         self.assertEqual({"J50"}, set(registered))
