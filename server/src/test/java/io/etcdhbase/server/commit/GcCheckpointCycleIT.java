@@ -34,7 +34,6 @@ import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 
 /** Real selected Compact, sealed pin registries, per-bucket retirement and durable restart. */
@@ -120,11 +119,16 @@ class GcCheckpointCycleIT {
   }
 
   private static void runUntil(GcCheckpointCycle cycle, java.util.function.BooleanSupplier complete) throws Exception {
-    for (int pages = 0; pages < 200; pages++) {
+    runUntil(cycle, complete, 200);
+  }
+
+  private static void runUntil(GcCheckpointCycle cycle, java.util.function.BooleanSupplier complete,
+      int maximumPages) throws Exception {
+    for (int pages = 0; pages < maximumPages; pages++) {
       if (complete.getAsBoolean()) return;
       run(cycle);
     }
-    fail("bounded pages must reach the required durable checkpoint state");
+    assertTrue(complete.getAsBoolean(), "bounded pages must reach the required durable checkpoint state");
   }
 
   private static boolean allDomainsComplete(String group, GcCheckpointStore checkpoints, RequestScope scope) {
@@ -133,6 +137,15 @@ class GcCheckpointCycleIT {
         if (checkpoints.read(group, domain, bucket, scope).join()
             .filter(checkpoint -> checkpoint.completion().covers(16, 20)).isEmpty()) return false;
       }
+    }
+    return true;
+  }
+
+  private static boolean eventBucketsComplete(String group, GcCheckpointStore checkpoints,
+      RequestScope scope, long revision, long sequence) {
+    for (int bucket = 0; bucket < 2; bucket++) {
+      if (checkpoints.read(group, SystemRecordClosure.Domain.EVENT, bucket, scope).join()
+          .filter(checkpoint -> checkpoint.completion().covers(revision, sequence)).isEmpty()) return false;
     }
     return true;
   }
@@ -182,21 +195,24 @@ class GcCheckpointCycleIT {
       };
       var first = cycle(environment, checkpoints, budgets, metrics, releasing);
       var boundary = new CountDownLatch(1);
-      var completed = new AtomicReference<GcCheckpointWorker.Outcome>();
-      var worker = new GcCheckpointWorker(Runnable::run, timer, Duration.ofSeconds(20), scope ->
-          first.run(scope).thenApply(outcome -> {
-            completed.set(outcome);
-            if (outcome == GcCheckpointWorker.Outcome.IDLE) boundary.countDown();
-            return outcome;
-          }), metrics);
+      var worker = new GcCheckpointWorker(Runnable::run, timer, Duration.ofSeconds(20), scope -> {
+        // IDLE only marks a scheduler wrap; trailing empty domains can finish before EVENT.
+        // Hold the exact checkpoint boundary until the test thread stops and drains the worker.
+        if (boundary.getCount() == 0) {
+          return java.util.concurrent.CompletableFuture.completedFuture(GcCheckpointWorker.Outcome.IDLE);
+        }
+        return first.run(scope).thenApply(outcome -> {
+          if (eventBucketsComplete(environment.group(), checkpoints, fixtureScope, 4, 4)) boundary.countDown();
+          return outcome;
+        });
+      }, metrics);
       try {
         worker.start();
-        assertTrue(boundary.await(60, TimeUnit.SECONDS), "worker must finish an actual bounded sweep");
+        assertTrue(boundary.await(60, TimeUnit.SECONDS), "worker must durably complete both pinned EVENT buckets");
       } finally {
         worker.stop();
         worker.drained().get(30, TimeUnit.SECONDS);
       }
-      assertEquals(GcCheckpointWorker.Outcome.IDLE, completed.get());
       assertEquals(0, metrics.gc().failures());
       for (var event : events) {
         assertTrue(records.read(SystemRecordType.EVENT, event.systemIdentity(), fixtureScope).join().isPresent());
@@ -218,12 +234,10 @@ class GcCheckpointCycleIT {
       pin.close();
       pin.releaseCompletion().toCompletableFuture().get(10, TimeUnit.SECONDS);
       var restarted = cycle(environment, checkpoints, budgets, metrics);
-      GcCheckpointWorker.Outcome outcome;
-      int pages = 0;
-      do {
-        outcome = run(restarted);
-        assertTrue(++pages < 30, "restart must make bounded progress from durable shards");
-      } while (outcome != GcCheckpointWorker.Outcome.IDLE);
+      // Each EVENT bucket has two fence pages and two collection pages; all other shards are empty.
+      int maximumRestartPages = SystemRecordClosure.Domain.values().length * 2 * 4;
+      runUntil(restarted, () -> eventBucketsComplete(environment.group(), checkpoints, fixtureScope, 16, 20),
+          maximumRestartPages);
       for (var event : events) {
         assertTrue(records.read(SystemRecordType.EVENT, event.systemIdentity(), fixtureScope).join().isEmpty());
         var lateCreate = assertThrows(java.util.concurrent.CompletionException.class,
