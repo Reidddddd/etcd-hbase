@@ -142,7 +142,8 @@
         "missingConfigurationAndShardCannotChangeAnActiveRegistryBeforeOpenFails",
         "lateInitialCreateCannotRestoreAMissingShardOfAnEstablishedRegistry",
         "corruptedDurableShardFailsClosed",
-        "completionCasLosingToDurableRevocationCannotReportSuccess"
+        "completionCasLosingToDurableRevocationCannotReportSuccess",
+        "resultOnlyTransactionPinUsesExplicitShardFormatAndRejectsLegacyLabelling"
       ]
     },
     {
@@ -345,7 +346,8 @@
         "closingAWindowRetainsAResultStillReferencedByAManifest",
         "runtimeClosureWaitsForADurableResultQueryThenKeepsTheNonReplayBinding",
         "closesAFinalizedSealedInvocationWithoutRequiringAClientReplay",
-        "floorAdvanceCannotCloseAnUndeclaredOrUnexpiredWindowAndUnhealthyClockRetainsIt"
+        "floorAdvanceCannotCloseAnUndeclaredOrUnexpiredWindowAndUnhealthyClockRetainsIt",
+        "retainedWindowCanBeQueriedAboveFloorsAndItsQueryFenceRejectsAnOlderClose"
       ]
     },
     {
@@ -552,14 +554,19 @@
         "resolvesEitherDurableInvocationOutcomeForProtocolProjection",
         "noChangeReplayRejectsMissingPagesAndAWindowClosedDuringLoad",
         "transactionResolutionDistinguishesNoChangeFromMetadataOnlyPublication",
-        "selectedAndNoChangeQueriesHoldDurableFloorsUntilMaterialization",
-        "gcWinningEitherRegistrationFloorPreventsAnyResultRead",
+        "selectedAndNoChangeQueriesHoldExactTransactionUntilMaterialization",
+        "resultQueriesRemainAvailableAfterBothRegistrationFloorsAdvance",
         "resultQueryProtectionAcceptsTerminalRevisionAndSequence",
         "expiredOrRevokedQueryCannotDeliverMaterializedBytes",
         "cancelledQueryKeepsDurableProtectionUntilTheActualProducerStops",
         "failedProducerDrainKeepsThePinAndSurfacesCleanupFailure",
         "closedWindowHasAnExplicitFailureForEveryResolutionEntryPoint",
-        "queryDeadlineMustFitInsideTheDurablePinLease"
+        "longAndUnboundedRequestDeadlinesCanRegisterExactResultProtection",
+        "cancelledProducerIsRenewedAcrossItsOriginalLeaseUntilPhysicalDrain",
+        "longDeadlineStillResolvesTheAlreadyFinalizedOriginalResult",
+        "lostQueryFenceAcknowledgementAndFreshReplayKeepDistinctAdmissionNonces",
+        "lostAdmissionAckCanFinishAfterClosureStartsButNewQueriesCannotEnter",
+        "revokedDuringControlReadDoesNotDispatchTheCollectableDecision"
       ]
     },
     {
@@ -585,6 +592,30 @@
       "class": "io.etcdhbase.server.commit.InvocationResultErrorRpcTest",
       "methods": [
         "distinguishesClosedWindowsProtectionAdmissionAndCorruptionOverRpc"
+      ]
+    },
+    {
+      "module": "core",
+      "kind": "surefire",
+      "class": "io.etcdhbase.core.commit.ResultCatalogLoadTest",
+      "methods": [
+        "revokedProtectionStopsBeforeTheNextPageAndReturnsNoPartialResult"
+      ]
+    },
+    {
+      "module": "server",
+      "kind": "failsafe",
+      "class": "io.etcdhbase.server.M3RuntimeIT",
+      "methods": [
+        "longDeadlinePutAndTxnResolveTheirCommittedResultsWithAShorterPinLease"
+      ]
+    },
+    {
+      "module": "hbase",
+      "kind": "surefire",
+      "class": "io.etcdhbase.hbase.codec.InvocationMessagesTest",
+      "methods": [
+        "queryFenceAndClosingStateRoundTripAndMalformedNonceIsRejected"
       ]
     }
   ]

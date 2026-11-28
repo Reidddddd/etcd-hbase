@@ -5,7 +5,6 @@ import io.etcdhbase.core.commit.EventIndexBackfillCheckpoint;
 import io.etcdhbase.core.commit.RetirementTombstone;
 import io.etcdhbase.core.commit.SystemRecordEntry;
 import io.etcdhbase.core.commit.SystemRecordPage;
-import io.etcdhbase.core.commit.SystemRecordRetirement;
 import io.etcdhbase.core.commit.SystemRecordRetirement.Permit;
 import io.etcdhbase.core.commit.SystemRecordRetirement.Reason;
 import io.etcdhbase.core.commit.SystemRecordRetirement.Outcome;
@@ -37,12 +36,10 @@ import org.apache.hadoop.hbase.client.AsyncConnection;
 import org.apache.hadoop.hbase.client.AsyncTable;
 import org.apache.hadoop.hbase.client.CheckAndMutate;
 import org.apache.hadoop.hbase.client.Consistency;
-import org.apache.hadoop.hbase.client.Delete;
 import org.apache.hadoop.hbase.client.Durability;
 import org.apache.hadoop.hbase.client.Get;
 import org.apache.hadoop.hbase.client.Put;
 import org.apache.hadoop.hbase.client.Result;
-import org.apache.hadoop.hbase.client.RowMutations;
 import org.apache.hadoop.hbase.client.Scan;
 import org.apache.hadoop.hbase.filter.BinaryComparator;
 import org.apache.hadoop.hbase.filter.Filter;
@@ -681,11 +678,11 @@ public final class HBaseSystemRecordStore implements SystemRecordStore {
             identity, expected, previousEvidence, evidence, permit, scope));
   }
 
-  CompletableFuture<Boolean> closeInvocationWindow(ByteKey identity, ByteKey expected,
+  CompletableFuture<Boolean> transitionInvocationWindow(ByteKey identity, ByteKey expected,
       ByteKey replacement, ByteKey evidence, Permit permit, RequestScope scope) {
     requireGcFencing();
     return requireCurrentGcFencing(scope).thenCompose(ignored ->
-        new HBaseSystemRecordGcMutations(this, binding).closeInvocationWindow(
+        new HBaseSystemRecordGcMutations(this, binding).transitionInvocationWindow(
             identity, expected, replacement, evidence, permit, scope));
   }
 

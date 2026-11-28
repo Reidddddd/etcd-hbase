@@ -15,7 +15,6 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneOffset;
-import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -24,6 +23,37 @@ import java.util.concurrent.CompletionException;
 import org.junit.jupiter.api.Test;
 
 class InvocationResultResolverTest {
+  @Test
+  void lostQueryFenceAcknowledgementAndFreshReplayKeepDistinctAdmissionNonces() throws Exception {
+    try (var fixture = new Fixture()) {
+      fixture.completeWithoutChanges();
+      fixture.invocations.loseQueryFenceAcknowledgement = true;
+      try (var first = fixture.resolveNoChanges()) {
+        assertArrayEquals(new byte[] {1, 2, 3}, bytes(first.payload()));
+      }
+      var firstFence = fixture.invocations.binding.resultQueryFence().orElseThrow();
+      try (var replay = fixture.resolveNoChanges()) {
+        assertArrayEquals(new byte[] {1, 2, 3}, bytes(replay.payload()));
+      }
+      assertFalse(firstFence.equals(fixture.invocations.binding.resultQueryFence().orElseThrow()));
+    }
+  }
+
+  @Test
+  void lostAdmissionAckCanFinishAfterClosureStartsButNewQueriesCannotEnter() throws Exception {
+    try (var fixture = new Fixture()) {
+      fixture.completeWithoutChanges();
+      fixture.invocations.loseQueryFenceAcknowledgement = true;
+      fixture.invocations.closeAdmissionAfterFence = true;
+      try (var first = fixture.resolveNoChanges()) {
+        assertArrayEquals(new byte[] {1, 2, 3}, bytes(first.payload()));
+      }
+      assertTrue(fixture.invocations.binding.queryWindowClosing());
+      var failure = assertThrows(CompletionException.class, fixture::resolveNoChanges);
+      assertInstanceOf(ResultQueryUnavailable.class, failure.getCause());
+    }
+  }
+
   @Test
   void resolvesLostTransitionAcknowledgementAndReplaysTheSamePersistedBytes() throws Exception {
     try (Fixture fixture = new Fixture()) {
@@ -150,14 +180,16 @@ class InvocationResultResolverTest {
   }
 
   @Test
-  void selectedAndNoChangeQueriesHoldDurableFloorsUntilMaterialization() throws Exception {
+  void selectedAndNoChangeQueriesHoldExactTransactionUntilMaterialization() throws Exception {
     for (boolean noChanges : new boolean[] {false, true}) {
       try (var fixture = new Fixture()) {
         if (noChanges) fixture.completeWithoutChanges();
         fixture.results.afterRead = () -> {
           var boundary = fixture.pins.advanceRegistrationFloors(9, 8, fixture.scope).join();
-          assertEquals(2, boundary.safeRevision());
-          assertEquals(1, boundary.safeSequence());
+          assertEquals(9, boundary.safeRevision());
+          assertEquals(8, boundary.safeSequence());
+          assertTrue(boundary.protections().stream().anyMatch(protection ->
+              protection.transactionId().equals(Optional.of(fixture.invocations.binding.transactionId()))));
           var reopened = SnapshotPinManager.open(fixture.pinRecords, fixture.pinConfiguration,
               fixture.clock, fixture.scope).join();
           assertEquals(boundary, reopened.readBoundary(fixture.scope).join());
@@ -175,19 +207,18 @@ class InvocationResultResolverTest {
   }
 
   @Test
-  void queryDeadlineMustFitInsideTheDurablePinLease() throws Exception {
+  void longAndUnboundedRequestDeadlinesCanRegisterExactResultProtection() throws Exception {
     try (var fixture = new Fixture()) {
-      for (var queryScope : List.of(RequestScope.withTimeout(Duration.ofMinutes(2)),
+      for (var queryScope : List.of(RequestScope.withTimeout(Duration.ofMinutes(10)),
           RequestScope.withoutDeadline())) {
         try (queryScope) {
-          var failure = assertThrows(CompletionException.class, () -> fixture.pins
-              .registerResultQuery(fixture.invocations.binding, queryScope).join());
-          var unavailable = assertInstanceOf(ResultQueryUnavailable.class, failure.getCause());
-          assertEquals(ResultQueryUnavailable.Reason.PROTECTION_UNAVAILABLE, unavailable.reason());
+          var pin = fixture.pins.registerResultQuery(fixture.invocations.binding, queryScope).join();
+          var protection = fixture.pins.readBoundary(queryScope).join().protections().getFirst();
+          assertEquals(Optional.of(fixture.invocations.binding.transactionId()), protection.transactionId());
+          assertTrue(protection.rootIdentity().isEmpty());
+          pin.complete(queryScope).join();
         }
       }
-      assertTrue(fixture.pins.readBoundary(fixture.scope).join().protections().isEmpty());
-      assertEquals(0, fixture.controlReads);
     }
   }
 
@@ -208,16 +239,20 @@ class InvocationResultResolverTest {
   }
 
   @Test
-  void gcWinningEitherRegistrationFloorPreventsAnyResultRead() throws Exception {
-    for (boolean revision : new boolean[] {false, true}) {
-      try (var fixture = new Fixture()) {
-        fixture.pins.advanceRegistrationFloors(revision ? 3 : 0, revision ? 0 : 2, fixture.scope).join();
-        fixture.results.afterRead = () -> { throw new AssertionError("unprotected result read"); };
-        var failure = assertThrows(CompletionException.class, fixture::resolve);
-        assertInstanceOf(ResultQueryUnavailable.class, failure.getCause());
-        assertEquals(0, fixture.controlReads, "rejection precedes collectable decision and manifest reads");
-        assertTrue(fixture.pins.readBoundary(fixture.scope).join().protections().isEmpty());
+  void resultQueriesRemainAvailableAfterBothRegistrationFloorsAdvance() throws Exception {
+    try (var fixture = new Fixture()) {
+      fixture.pins.advanceRegistrationFloors(9, 8, fixture.scope).join();
+      fixture.results.afterRead = () -> {
+        var boundary = fixture.pins.readBoundary(fixture.scope).join();
+        assertEquals(9, boundary.safeRevision());
+        assertEquals(8, boundary.safeSequence());
+        assertTrue(boundary.protections().stream().anyMatch(protection ->
+            protection.transactionId().equals(Optional.of(fixture.invocations.binding.transactionId()))));
+      };
+      try (var result = fixture.resolve()) {
+        assertArrayEquals(new byte[] {1, 2, 3}, bytes(result));
       }
+      assertTrue(fixture.invocations.binding.resultQueryFence().isPresent());
     }
   }
 
@@ -254,6 +289,59 @@ class InvocationResultResolverTest {
   }
 
   @Test
+  void cancelledProducerIsRenewedAcrossItsOriginalLeaseUntilPhysicalDrain() throws Exception {
+    try (var fixture = new Fixture(Duration.ofMillis(90), Duration.ofSeconds(5));
+        var inspection = RequestScope.withTimeout(Duration.ofSeconds(5))) {
+      fixture.completeWithoutChanges();
+      var producer = new CompletableFuture<Void>();
+      var renewed = new java.util.concurrent.CountDownLatch(1);
+      fixture.pinRecords.shardUpdated = shard -> {
+        if (shard.slots().stream().anyMatch(slot -> slot.status() == SnapshotPinShard.Status.ACTIVE
+            && slot.expiresAtEpochMillis() >= 1170)) renewed.countDown();
+      };
+      fixture.scope.trackPhysicalProducer(producer);
+      fixture.results.afterRead = () -> fixture.scope.cancel();
+      try {
+        assertThrows(CompletionException.class, fixture::resolveNoChanges);
+        fixture.now.set(1080);
+        assertTrue(renewed.await(5, java.util.concurrent.TimeUnit.SECONDS));
+        fixture.now.set(1100); // The initial lease expired at 1090, the renewed one has not.
+        var boundary = fixture.pins.advanceRegistrationFloors(9, 8, inspection).join();
+        assertTrue(boundary.protections().stream().anyMatch(protection ->
+            protection.transactionId().equals(Optional.of(fixture.invocations.binding.transactionId()))));
+        assertFalse(fixture.scope.cleanupCompletion().toCompletableFuture().isDone());
+      } finally {
+        producer.complete(null);
+      }
+      fixture.scope.cleanupOutcomeCompletion().toCompletableFuture().get(5, java.util.concurrent.TimeUnit.SECONDS);
+      assertTrue(fixture.pins.readBoundary(inspection).join().protections().isEmpty());
+    }
+  }
+
+  @Test
+  void revokedDuringControlReadDoesNotDispatchTheCollectableDecision() throws Exception {
+    try (var fixture = new Fixture()) {
+      fixture.afterControlRead = () -> {
+        fixture.now.addAndGet(61_000);
+        fixture.pins.revokeExpiredPins(fixture.scope).join();
+      };
+      assertThrows(CompletionException.class, fixture::resolve);
+      assertEquals(0, fixture.decisionReads);
+      assertEquals(0, fixture.budgets.snapshot().allocatedBytes());
+    }
+  }
+
+  @Test
+  void longDeadlineStillResolvesTheAlreadyFinalizedOriginalResult() throws Exception {
+    try (var fixture = new Fixture(Duration.ofMillis(90), Duration.ofMinutes(10));
+        var result = fixture.resolve()) {
+      assertArrayEquals(new byte[] {1, 2, 3}, bytes(result));
+      assertEquals(InvocationBinding.State.SELECTED, fixture.invocations.binding.state());
+      assertTrue(fixture.invocations.binding.resultQueryFence().isPresent());
+    }
+  }
+
+  @Test
   void failedProducerDrainKeepsThePinAndSurfacesCleanupFailure() throws Exception {
     try (var fixture = new Fixture(); var inspection = RequestScope.withTimeout(Duration.ofSeconds(5))) {
       fixture.completeWithoutChanges();
@@ -281,7 +369,7 @@ class InvocationResultResolverTest {
   private static final class Fixture implements AutoCloseable {
     private final ByteKey digest = ByteKey.copyOf(new byte[32]);
     private final InvocationId id = InvocationId.create();
-    private final RequestScope scope = RequestScope.withTimeout(Duration.ofSeconds(5));
+    private final RequestScope scope;
     private final BudgetManager budgets;
     private final BudgetManager.Account account;
     private final InvocationMemory invocations;
@@ -289,8 +377,7 @@ class InvocationResultResolverTest {
     private final ResultReference reference;
     private final InvocationResultResolver resolver;
     private final PinRecords pinRecords = new PinRecords();
-    private final SnapshotPinConfiguration pinConfiguration =
-        new SnapshotPinConfiguration(1, 16, Duration.ofMinutes(1));
+    private final SnapshotPinConfiguration pinConfiguration;
     private final java.util.concurrent.atomic.AtomicLong now = new java.util.concurrent.atomic.AtomicLong(1000);
     private final Clock clock = new Clock() {
       @Override public java.time.ZoneId getZone() { return ZoneOffset.UTC; }
@@ -299,8 +386,16 @@ class InvocationResultResolverTest {
     };
     private final SnapshotPinManager pins;
     private int controlReads;
+    private int decisionReads;
+    private Runnable afterControlRead;
 
     private Fixture() throws Exception {
+      this(Duration.ofMinutes(1), Duration.ofSeconds(5));
+    }
+
+    private Fixture(Duration lease, Duration timeout) throws Exception {
+      scope = RequestScope.withTimeout(timeout);
+      pinConfiguration = new SnapshotPinConfiguration(1, 16, lease);
       var limits = new BudgetManager.Limits(2, 0, 2, 1, 1, 0, 2_000_000);
       budgets = new BudgetManager(limits, Map.of("group", limits), limits);
       account = budgets.admit("group", scope, new BudgetManager.Reservation(0, 1, 1_000_000, 100));
@@ -320,6 +415,7 @@ class InvocationResultResolverTest {
       CommitControlStore control = new CommitControlStore() {
         @Override public CompletableFuture<Optional<ControlSnapshot>> read(RequestScope ignored) {
           controlReads++;
+          if (afterControlRead != null) afterControlRead.run();
           return CompletableFuture.completedFuture(Optional.of(new ControlSnapshot(finalized, new byte[] {1})));
         }
         @Override public CompletableFuture<Boolean> initializeIfAbsent(CommitState state, RequestScope ignored) {
@@ -331,6 +427,7 @@ class InvocationResultResolverTest {
       CommitDecision decision = CommitDecision.from(slot);
       CommitDecisionRepository decisions = new CommitDecisionRepository() {
         @Override public CompletableFuture<Optional<CommitDecision>> read(long sequence, RequestScope ignored) {
+          decisionReads++;
           return CompletableFuture.completedFuture(sequence == 1 ? Optional.of(decision) : Optional.empty());
         }
         @Override public CompletableFuture<SystemRecordStore.CreateResult> createIfAbsent(
@@ -362,7 +459,8 @@ class InvocationResultResolverTest {
 
   private static final class PinRecords implements SystemRecordStore {
     private record Key(SystemRecordType type, ByteKey identity) {}
-    private final Map<Key, ByteKey> values = new HashMap<>();
+    private final Map<Key, ByteKey> values = new java.util.concurrent.ConcurrentHashMap<>();
+    private volatile java.util.function.Consumer<SnapshotPinShard> shardUpdated = ignored -> {};
     @Override public int bucket(SystemRecordType type, ByteKey identity) { return 0; }
     @Override public CompletableFuture<Optional<ByteKey>> read(
         SystemRecordType type, ByteKey identity, RequestScope scope) {
@@ -377,9 +475,12 @@ class InvocationResultResolverTest {
     @Override public CompletableFuture<Boolean> compareAndSet(SystemRecordType type, ByteKey identity,
         Optional<ByteKey> expected, ByteKey replacement, RequestScope scope) {
       var key = new Key(type, identity);
-      if (!Optional.ofNullable(values.get(key)).equals(expected)) return CompletableFuture.completedFuture(false);
-      values.put(key, replacement);
-      return CompletableFuture.completedFuture(true);
+      boolean updated = expected.isPresent() ? values.replace(key, expected.orElseThrow(), replacement)
+          : values.putIfAbsent(key, replacement) == null;
+      if (updated && type == SystemRecordType.SNAPSHOT_PIN && identity.length() == 24) {
+        shardUpdated.accept(SnapshotPinRecordCodec.decodeShard(replacement));
+      }
+      return CompletableFuture.completedFuture(updated);
     }
   }
 
@@ -387,6 +488,8 @@ class InvocationResultResolverTest {
     private InvocationBinding binding;
     private boolean loseAcknowledgement;
     private boolean closeAfterCas;
+    private boolean loseQueryFenceAcknowledgement;
+    private boolean closeAdmissionAfterFence;
     private int casCalls;
     private InvocationMemory(InvocationBinding binding) { this.binding = binding; }
     @Override public CompletableFuture<Optional<InvocationBinding>> read(InvocationId id, RequestScope scope) {
@@ -396,10 +499,17 @@ class InvocationResultResolverTest {
         InvocationBinding binding, RequestScope scope) { throw new UnsupportedOperationException(); }
     @Override public CompletableFuture<Boolean> compareAndSet(
         InvocationBinding expected, InvocationBinding replacement, RequestScope scope) {
-      casCalls++;
+      boolean stateTransition = expected.state() != replacement.state();
+      if (stateTransition) casCalls++;
       if (binding != expected) return CompletableFuture.completedFuture(false);
-      binding = closeAfterCas ? replacement.closeQueryWindow() : replacement;
-      if (loseAcknowledgement) {
+      binding = closeAfterCas && stateTransition ? replacement.closeQueryWindow() : replacement;
+      boolean queryAdmission = !expected.resultQueryFence().equals(replacement.resultQueryFence());
+      if (queryAdmission && closeAdmissionAfterFence) binding = binding.beginQueryWindowClosure();
+      if (queryAdmission && loseQueryFenceAcknowledgement) {
+        loseQueryFenceAcknowledgement = false;
+        return CompletableFuture.failedFuture(new BackendFailure(BackendFailure.Category.UNKNOWN));
+      }
+      if (loseAcknowledgement && stateTransition) {
         loseAcknowledgement = false;
         return CompletableFuture.failedFuture(new BackendFailure(BackendFailure.Category.UNKNOWN));
       }

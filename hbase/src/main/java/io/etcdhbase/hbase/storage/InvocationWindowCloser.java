@@ -49,7 +49,7 @@ public final class InvocationWindowCloser {
   /** The result is collected separately through the actual reference graph. */
   public record Closed(ByteKey invocation) implements Outcome {}
 
-  /** An unresolved, protected or concurrently changed binding is retained unchanged. */
+  /** Keeps the binding and references; an expired window may already have stopped admission. */
   public record Retained(ByteKey invocation, Skip skip) implements Outcome {}
 
   /** The checkpoint worker visits RESULT separately, keeping each invocation page bounded. */
@@ -73,11 +73,9 @@ public final class InvocationWindowCloser {
 
   private CompletableFuture<Outcome> closeBinding(ByteKey identity, InvocationBinding binding,
       SystemRecordRetirement.Permit permit, RequestScope scope) {
-    return authority.validate(permit, scope).thenCompose(protections -> {
+    return authority.validate(permit, scope).thenCompose(ignored -> {
       if (binding.baseRevision() >= permit.safeRevision() - 1
-          || binding.baseSequence() >= permit.safeSequence() - 1
-          || protections.stream().anyMatch(protection -> protection.transactionId()
-              .filter(binding.transactionId()::equals).isPresent())) {
+          || binding.baseSequence() >= permit.safeSequence() - 1) {
         return retained(identity, Skip.STILL_PROTECTED);
       }
       return resolvedWindow(binding, scope).thenCompose(resolved -> {
@@ -93,7 +91,12 @@ public final class InvocationWindowCloser {
     if (!now.healthy()) return retained(identity, Skip.WINDOW_RETAINED);
     return retirement.readInvocationWindowEvidence(identity, scope).thenCompose(found -> {
       var witness = found.map(InvocationWindowEvidence::decode);
-      if (witness.isEmpty() || witness.orElseThrow().minimumMillis() < retention.minimum().toMillis()) {
+      if (witness.isEmpty()) {
+        return original.queryWindowClosing() ? retained(identity, Skip.WINDOW_RETAINED)
+            : startRetentionWindow(identity, original, found, permit, scope);
+      }
+      if (!original.queryWindowClosing()
+          && witness.orElseThrow().minimumMillis() < retention.minimum().toMillis()) {
         return startRetentionWindow(identity, original, found, permit, scope);
       }
       // A healthy lower bound proves expiry permanently; a later clock failure cannot make
@@ -101,8 +104,30 @@ public final class InvocationWindowCloser {
       var checkedTime = retention.time().observe();
       if (!checkedTime.healthy() || checkedTime.nowLowerEpochMillis()
           < witness.orElseThrow().notBeforeEpochMillis()) return retained(identity, Skip.WINDOW_RETAINED);
-      return retirement.closeInvocationWindow(identity, ByteKey.copyOf(InvocationMessages.encode(original)),
-          ByteKey.copyOf(InvocationMessages.encode(resolved.closeQueryWindow())), found.orElseThrow(), permit, scope)
+      return beginClosure(identity, original, resolved, found.orElseThrow(), permit, scope);
+    });
+  }
+
+  private CompletableFuture<Outcome> beginClosure(ByteKey identity, InvocationBinding original,
+      InvocationBinding resolved, ByteKey evidence, SystemRecordRetirement.Permit permit, RequestScope scope) {
+    if (original.queryWindowClosing()) return finishClosure(identity, original, evidence, permit, scope);
+    var draining = resolved.beginQueryWindowClosure();
+    // Stop admission even when existing readers are active; references remain intact while they drain.
+    return retirement.transitionInvocationWindow(identity, ByteKey.copyOf(InvocationMessages.encode(original)),
+        ByteKey.copyOf(InvocationMessages.encode(draining)), evidence, permit, scope)
+        .thenCompose(updated -> updated ? finishClosure(identity, draining, evidence, permit, scope)
+            : retained(identity, Skip.ROW_CHANGED));
+  }
+
+  private CompletableFuture<Outcome> finishClosure(ByteKey identity, InvocationBinding draining,
+      ByteKey evidence, SystemRecordRetirement.Permit permit, RequestScope scope) {
+    return authority.validate(permit, scope).thenCompose(protections -> {
+      if (protections.stream().anyMatch(protection -> protection.transactionId()
+          .filter(draining.transactionId()::equals).isPresent())) {
+        return retained(identity, Skip.STILL_PROTECTED);
+      }
+      return retirement.transitionInvocationWindow(identity, ByteKey.copyOf(InvocationMessages.encode(draining)),
+          ByteKey.copyOf(InvocationMessages.encode(draining.closeQueryWindow())), evidence, permit, scope)
           .thenApply(closed -> closed ? new Closed(identity) : new Retained(identity, Skip.ROW_CHANGED));
     });
   }

@@ -182,7 +182,7 @@ class HBaseSystemRecordClosureTest {
       var candidate = new PreparedCandidate(TransactionId.create(), 1, 0, 1, storedValue());
       var target = new SystemRecordEntry(candidate.systemIdentity(), ByteKey.copyOf(ManifestMessages.encode(candidate)));
       var invocation = InvocationBinding.restore(InvocationId.create(), DIGEST, DIGEST,
-          candidate.transactionId(), 1, 0, 1, state, Optional.empty(), Optional.empty());
+          candidate.transactionId(), 1, 0, 1, state, Optional.empty(), Optional.empty(), Optional.empty(), false);
       stubEmptyScans(records, scope);
       when(records.scanBucket(eq(SystemRecordType.CANDIDATE), eq(0), any(), anyInt(), anyLong(), eq(scope)))
           .thenReturn(CompletableFuture.completedFuture(page(target)));

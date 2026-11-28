@@ -15,8 +15,12 @@ public final class ResultQueryUnavailable extends IllegalStateException {
   }
 
   public ResultQueryUnavailable(Reason reason) {
+    this(reason, null);
+  }
+
+  public ResultQueryUnavailable(Reason reason, Throwable cause) {
     super(reason == Reason.WINDOW_CLOSED ? "invocation result is no longer queryable"
-        : "invocation result protection is unavailable");
+        : "invocation result protection is unavailable", cause);
     this.reason = Objects.requireNonNull(reason, "reason");
   }
 

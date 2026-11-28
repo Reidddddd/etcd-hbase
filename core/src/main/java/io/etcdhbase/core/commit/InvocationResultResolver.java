@@ -6,7 +6,7 @@ import io.etcdhbase.core.request.RequestScope;
 import io.etcdhbase.core.scan.BudgetManager;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
-import java.util.function.Function;
+import java.util.function.BiFunction;
 
 /** Resolves a finalized invocation's original result without rereading current business data. */
 public final class InvocationResultResolver {
@@ -90,7 +90,7 @@ public final class InvocationResultResolver {
       RequestScope scope, BudgetManager.Account account) {
     return readSelectedBinding(id, requestDigest, authorizationDigest, scope, account)
         .thenCompose(binding -> protect(binding, scope,
-            current -> resolveSelectedBinding(current, scope, account)));
+            (current, protection) -> resolveSelectedBinding(current, scope, account, protection)));
   }
 
   /** Resolves either kind of durable invocation outcome without consulting current KV data. */
@@ -98,37 +98,31 @@ public final class InvocationResultResolver {
       InvocationId id, ByteKey requestDigest, ByteKey authorizationDigest,
       RequestScope scope, BudgetManager.Account account) {
     return readMatching(id, requestDigest, authorizationDigest, scope, account)
-        .thenCompose(binding -> protect(binding, scope, current -> resolveBinding(current, scope, account)));
+        .thenCompose(binding -> protect(binding, scope,
+            (current, protection) -> resolveBinding(current, scope, account, protection)));
   }
 
   private CompletableFuture<ResolvedInvocation> resolveBinding(
-      InvocationBinding binding, RequestScope scope, BudgetManager.Account account) {
+      InvocationBinding binding, RequestScope scope, BudgetManager.Account account,
+      ResultQueryProtection protection) {
     if (binding.state() == InvocationBinding.State.NO_CHANGES) {
-      return loadNoChanges(binding, scope, account).thenApply(result -> result);
+      return loadNoChanges(binding, scope, account, protection).thenApply(result -> result);
     }
-    return resolveSelectedBinding(binding, scope, account).thenApply(result -> result);
+    return resolveSelectedBinding(binding, scope, account, protection).thenApply(result -> result);
   }
 
   private <T extends ResolvedInvocation> CompletableFuture<T> protect(
-      InvocationBinding binding, RequestScope scope, Function<InvocationBinding, CompletableFuture<T>> load) {
-    if (binding.state() != InvocationBinding.State.NO_CHANGES
+      InvocationBinding binding, RequestScope scope,
+      BiFunction<InvocationBinding, ResultQueryProtection, CompletableFuture<T>> load) {
+    if (binding.queryWindowClosing() || (binding.state() != InvocationBinding.State.NO_CHANGES
         && binding.state() != InvocationBinding.State.SEALED
-        && binding.state() != InvocationBinding.State.SELECTED) {
+        && binding.state() != InvocationBinding.State.SELECTED)) {
       return CompletableFuture.failedFuture(new ResultQueryUnavailable());
     }
-    return pins.registerResultQuery(binding, scope).exceptionallyCompose(failure -> {
-      Throwable cause = io.etcdhbase.core.error.CompletionFailures.unwrapCompletion(failure);
-      return CompletableFuture.failedFuture(cause instanceof SnapshotPinManager.RegistrationFloorExceeded
-          ? new ResultQueryUnavailable() : cause);
-    }).thenCompose(pin -> {
-      var protection = new ResultQueryProtection(pin, scope);
-      // Registration races the GC floors. Recheck the binding before touching collectable data.
-      return repository.read(binding.invocationId(), scope).thenCompose(found -> {
-        var current = found.orElseThrow(() -> new IllegalStateException("invocation disappeared"));
-        if (!current.sameAttempt(binding) || current.state() == InvocationBinding.State.WINDOW_CLOSED) {
-          return CompletableFuture.failedFuture(new ResultQueryUnavailable());
-        }
-        return load.apply(current);
+    return pins.registerResultQuery(binding, scope).thenCompose(pin -> {
+      var protection = new ResultQueryProtection(pin, scope, pins.configuration().leaseDuration());
+      return invocations.fenceResultQuery(binding, scope).thenCompose(current -> {
+        return load.apply(current, protection);
       }).thenCompose(result -> protection.complete().thenApply(ignored -> result)
           .whenComplete((ignored, failure) -> { if (failure != null) result.close(); }));
     });
@@ -146,8 +140,8 @@ public final class InvocationResultResolver {
   }
 
   private CompletableFuture<SelectedInvocation> resolveSelectedInvocation(
-      InvocationBinding binding, RequestScope scope) {
-    return outcomes.resolve(binding, scope).thenCompose(outcome -> {
+      InvocationBinding binding, RequestScope scope, ResultQueryProtection protection) {
+    return outcomes.resolveWithReadGuard(binding, scope, protection::beforeRead).thenCompose(outcome -> {
       if (outcome.state() != CommitOutcomeResolver.State.SELECTED_FINALIZED) {
         return CompletableFuture.failedFuture(new IllegalStateException("invocation is not finalized"));
       }
@@ -157,11 +151,12 @@ public final class InvocationResultResolver {
   }
 
   private CompletableFuture<ResolvedResult> resolveSelectedBinding(
-      InvocationBinding binding, RequestScope scope, BudgetManager.Account account) {
-    return resolveSelectedInvocation(binding, scope)
-        .thenCompose(selected -> readVerifiedResult(selected, scope))
+      InvocationBinding binding, RequestScope scope, BudgetManager.Account account,
+      ResultQueryProtection protection) {
+    return protection.read(() -> resolveSelectedInvocation(binding, scope, protection))
+        .thenCompose(selected -> protection.read(() -> readVerifiedResult(selected, scope)))
         .thenCompose(verified -> loadAndMark(verified.binding(), verified.decision(),
-            verified.reference(), scope, account));
+            verified.reference(), scope, account, protection));
   }
 
   private CompletableFuture<VerifiedResult> readVerifiedResult(
@@ -192,17 +187,19 @@ public final class InvocationResultResolver {
       InvocationId id, ByteKey requestDigest, ByteKey authorizationDigest,
       RequestScope scope, BudgetManager.Account account) {
     return readMatching(id, requestDigest, authorizationDigest, scope, account)
-        .thenCompose(binding -> protect(binding, scope, current -> loadNoChanges(current, scope, account)));
+        .thenCompose(binding -> protect(binding, scope,
+            (current, protection) -> loadNoChanges(current, scope, account, protection)));
   }
 
   private CompletableFuture<ResolvedNoChanges> loadNoChanges(
-      InvocationBinding binding, RequestScope scope, BudgetManager.Account account) {
+      InvocationBinding binding, RequestScope scope, BudgetManager.Account account,
+      ResultQueryProtection protection) {
     if (binding.state() != InvocationBinding.State.NO_CHANGES) {
       return CompletableFuture.failedFuture(new IllegalStateException("no-change result is not queryable"));
     }
     ResultReference reference = ResultReference.fromToken(ResultIdentity.from(binding),
         binding.resultReference().orElseThrow());
-    return results.load(reference, scope, account)
+    return results.loadWithReadGuard(reference, scope, account, protection::beforeRead)
         .thenCompose(payload -> verifyNoChangesWindow(binding, reference, payload, scope));
   }
 
@@ -278,12 +275,13 @@ public final class InvocationResultResolver {
   }
 
   private CompletableFuture<ResolvedResult> loadAndMark(InvocationBinding binding,
-      CommitDecision decision, ResultReference reference, RequestScope scope, BudgetManager.Account account) {
+      CommitDecision decision, ResultReference reference, RequestScope scope, BudgetManager.Account account,
+      ResultQueryProtection protection) {
     if (binding.state() == InvocationBinding.State.SELECTED
         && binding.resultReference().filter(reference.token()::equals).isEmpty()) {
       return CompletableFuture.failedFuture(new IllegalStateException("stored invocation result token differs"));
     }
-    return results.load(reference, scope, account).thenCompose(result -> {
+    return results.loadWithReadGuard(reference, scope, account, protection::beforeRead).thenCompose(result -> {
       try {
         CompletableFuture<InvocationBinding> marked = binding.state() == InvocationBinding.State.SEALED
             ? invocations.transition(binding, binding.selected(reference.token()), scope)

@@ -147,7 +147,7 @@ public final class SnapshotPinManager implements ReadViewPinRegistry {
     if (!active(scope)) return failed(inactive(scope));
     if (revision <= 0 || sequence <= 0 || digest == null || digest.length() != 32
         || transaction == null || rootIdentity == null || rootDigest == null
-        || transaction.isPresent() != rootIdentity.isPresent()
+        || rootIdentity.isPresent() && transaction.isEmpty()
         || rootIdentity.isPresent() != rootDigest.isPresent()
         || rootIdentity.filter(root -> root.length() == 0 || root.length() > 1024).isPresent()
         || rootDigest.filter(value -> value.length() != 32).isPresent()) {
@@ -170,11 +170,6 @@ public final class SnapshotPinManager implements ReadViewPinRegistry {
   CompletableFuture<PinLease> registerResultQuery(InvocationBinding binding, RequestScope scope) {
     Objects.requireNonNull(binding, "binding");
     Objects.requireNonNull(scope, "scope");
-    // One unary query must finish within this generation's lease. Reject before storage reads
-    // rather than let a long request outlive its protection and race ordinary GC revocation.
-    if (scope.remainingDeadlineNanos() >= configuration.leaseDuration().toNanos()) {
-      return failed(new ResultQueryUnavailable(ResultQueryUnavailable.Reason.PROTECTION_UNAVAILABLE));
-    }
     ByteKey digest = ManifestDigest.sha256(output -> {
       ManifestDigest.writeBytes(output, binding.invocationId().bytes());
       ManifestDigest.writeBytes(output, binding.transactionId().bytes());
@@ -184,11 +179,10 @@ public final class SnapshotPinManager implements ReadViewPinRegistry {
       output.writeLong(binding.baseRevision());
       output.writeLong(binding.baseSequence());
     });
-    // At the counter limit no later GC boundary can close this window.
-    long revision = binding.baseRevision() == Long.MAX_VALUE ? Long.MAX_VALUE : binding.baseRevision() + 1;
-    long sequence = binding.baseSequence() == Long.MAX_VALUE ? Long.MAX_VALUE : binding.baseSequence() + 1;
-    return registerProtected(revision, sequence, digest, Optional.empty(),
-        Optional.empty(), Optional.empty(), scope);
+    // Results need only their exact transaction records, never old business KV history.
+    // A following invocation-row CAS fences GC snapshots captured before this registration.
+    return registerProtected(Long.MAX_VALUE, Long.MAX_VALUE, digest,
+        Optional.of(binding.transactionId()), Optional.empty(), Optional.empty(), scope);
   }
 
   /**

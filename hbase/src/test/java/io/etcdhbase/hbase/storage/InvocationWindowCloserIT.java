@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.etcdhbase.core.bytes.ByteKey;
@@ -22,7 +23,6 @@ import io.etcdhbase.core.commit.ResultIdentity;
 import io.etcdhbase.core.commit.ResultPage;
 import io.etcdhbase.core.commit.ResultPageReference;
 import io.etcdhbase.core.commit.ResultPreparation;
-import io.etcdhbase.core.commit.ResultReference;
 import io.etcdhbase.core.commit.ResultRepository;
 import io.etcdhbase.core.commit.SnapshotPinManager;
 import io.etcdhbase.core.commit.SystemRecordClosure;
@@ -85,8 +85,13 @@ class InvocationWindowCloserIT {
         var closure = new HBaseSystemRecordClosure(store, SystemRecordGcTestFixture.resultWindowRetention());
         closure.collect(SystemRecordClosure.Domain.INVOCATION, bucket, Optional.empty(), 1,
             authority.authorize(scope), scope).join();
-        assertEquals(InvocationBinding.State.NO_CHANGES,
-            new HBaseInvocationRepository(store).read(preparing.invocationId(), scope).join().orElseThrow().state());
+        var draining = new HBaseInvocationRepository(store).read(preparing.invocationId(), scope).join().orElseThrow();
+        assertEquals(InvocationBinding.State.NO_CHANGES, draining.state());
+        assertTrue(draining.queryWindowClosing());
+        var rejected = assertThrows(java.util.concurrent.ExecutionException.class, () -> query.resolver.resolveNoChanges(
+            preparing.invocationId(), preparing.requestDigest(), preparing.authorizationScopeDigest(),
+            queryScope, query.account).get(2, java.util.concurrent.TimeUnit.SECONDS));
+        assertInstanceOf(io.etcdhbase.core.commit.ResultQueryUnavailable.class, rejected.getCause());
         query.gate.complete(null);
         try (var result = query.result.get(20, java.util.concurrent.TimeUnit.SECONDS)) {
           assertEquals(3, result.payload().buffer().remaining());
@@ -173,6 +178,16 @@ class InvocationWindowCloserIT {
       var budgets = new BudgetManager(limits, Map.of("group", limits), limits);
       account = budgets.admit("group", scope, new BudgetManager.Reservation(0, 1, 1_000_000, 100));
       result = resolver.resolveNoChanges(binding.invocationId(), binding.requestDigest(),
+          binding.authorizationScopeDigest(), scope, account);
+    }
+
+    private CompletableFuture<InvocationResultResolver.ResolvedNoChanges> replay(HBaseSystemRecordStore store,
+        SnapshotPinManager pins, CompletableFuture<Void> pageGate, CompletableFuture<Void> pageReading) {
+      var reader = new InvocationResultResolver(new HBaseInvocationRepository(store),
+          new CommitOutcomeResolver(store.controlStore(), new HBaseCommitDecisionRepository(store)),
+          new ManifestCatalog(new HBaseManifestRepository(store)),
+          new ResultCatalog(delayedPages(new HBaseResultRepository(store), pageGate, pageReading)), pins);
+      return reader.resolveNoChanges(binding.invocationId(), binding.requestDigest(),
           binding.authorizationScopeDigest(), scope, account);
     }
 
@@ -359,6 +374,43 @@ class InvocationWindowCloserIT {
       healthy.set(true);
       assertInstanceOf(InvocationWindowCloser.Closed.class,
           new InvocationWindowCloser(store, policy).close(identity, permit, scope).join());
+    }
+  }
+
+  @Test
+  void retainedWindowCanBeQueriedAboveFloorsAndItsQueryFenceRejectsAnOlderClose() throws Exception {
+    try (var environment = M1TestEnvironment.start(1);
+        var scope = RequestScope.withTimeout(Duration.ofMinutes(3));
+        var queryScope = RequestScope.withTimeout(Duration.ofMinutes(1))) {
+      var store = open(environment, scope);
+      var authority = SystemRecordGcTestFixture.prepare(store, scope);
+      try (var query = new QueryFixture(store, authority.pins(), queryScope)) {
+        query.gate.complete(null);
+        try (var first = query.result.get(20, java.util.concurrent.TimeUnit.SECONDS)) {
+          assertEquals(3, first.payload().buffer().remaining());
+        }
+        var id = ByteKey.copyOf(query.binding.invocationId().bytes());
+        var permit = authority.authorize(scope);
+        var closer = new InvocationWindowCloser(store, SystemRecordGcTestFixture.resultWindowRetention());
+        assertInstanceOf(InvocationWindowCloser.Retained.class, closer.close(id, permit, scope).join());
+        var evidence = store.readInvocationWindowEvidence(id, scope).join().orElseThrow();
+        var old = new HBaseInvocationRepository(store).read(query.binding.invocationId(), scope).join().orElseThrow();
+        var gate = new CompletableFuture<Void>();
+        var reading = new CompletableFuture<Void>();
+        var replay = query.replay(store, authority.pins(), gate, reading);
+        try {
+          reading.get(20, java.util.concurrent.TimeUnit.SECONDS);
+          assertFalse(store.transitionInvocationWindow(id, ByteKey.copyOf(InvocationMessages.encode(old)),
+              ByteKey.copyOf(InvocationMessages.encode(old.beginQueryWindowClosure())), evidence, permit, scope).join(),
+              "an old binding CAS cannot cross the query's fresh same-row fence");
+          assertInstanceOf(InvocationWindowCloser.Retained.class, closer.close(id, permit, scope).join());
+        } finally {
+          gate.complete(null);
+        }
+        try (var result = replay.get(20, java.util.concurrent.TimeUnit.SECONDS)) {
+          assertEquals(3, result.payload().buffer().remaining());
+        }
+      }
     }
   }
 

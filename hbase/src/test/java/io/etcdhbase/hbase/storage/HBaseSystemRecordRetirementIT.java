@@ -737,6 +737,7 @@ class HBaseSystemRecordRetirementIT {
             var actual = future(invoke(target, method, args));
             if (args[0] instanceof CheckAndMutate mutation && mutation.getAction() instanceof Put put
                 && put.getFamilyCellMap().containsKey(FAMILY)
+                && loseWindowAcknowledgement.get() && closesWindow(put)
                 && loseWindowAcknowledgement.compareAndSet(true, false)) {
               return actual.thenCompose(value -> CompletableFuture.failedFuture(
                   new BackendFailure(BackendFailure.Category.UNKNOWN)));
@@ -752,6 +753,13 @@ class HBaseSystemRecordRetirementIT {
             return actual;
           });
     }
+    private static boolean closesWindow(Put put) {
+      var cells = put.get(FAMILY, HBaseSystemRecordStore.VALUE);
+      return !cells.isEmpty() && io.etcdhbase.hbase.codec.InvocationMessages.decode(
+          org.apache.hadoop.hbase.CellUtil.cloneValue(cells.getFirst())).state()
+          == io.etcdhbase.core.commit.InvocationBinding.State.WINDOW_CLOSED;
+    }
+
     private static Object invoke(Object target, java.lang.reflect.Method method, Object[] args) {
       try { return method.invoke(target, args); }
       catch (InvocationTargetException failure) { throw new CompletionException(failure.getCause()); }

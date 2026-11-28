@@ -66,7 +66,7 @@ final class HBaseSystemRecordGcMutations {
   }
 
   /** Closing also compares the exact retention witness; an extending writer cannot be bypassed. */
-  CompletableFuture<Boolean> closeInvocationWindow(ByteKey identity, ByteKey expected,
+  CompletableFuture<Boolean> transitionInvocationWindow(ByteKey identity, ByteKey expected,
       ByteKey replacement, ByteKey evidence, Permit permit, RequestScope scope) {
     InvocationWindowEvidence.decode(evidence);
     byte[] row = binding.row(SystemRecordType.INVOCATION, identity);
