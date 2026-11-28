@@ -552,6 +552,8 @@ class M5J52ReportTest(unittest.TestCase):
             "HistoryGcCheckpointStoreTest": "aNewOwnerFencesOldProgressButKeepsTheConfirmedCursor",
             "HistoryGcCycleTest": "unknownDeletionCannotAdvanceTheDurableVersionCursor",
             "PhysicalGcSummaryCycleTest": "conservativePinBoundsDoNotCompleteTheRequestedTarget",
+            "CompactForwarderTest": "unknownSendOutcomeNeverAllocatesAnotherAttempt",
+            "CompactOwnerLaneTest": "queuedCompactRechecksOwnerAndCancellationCannotDispatchIt",
             "PhysicalGcCompletionReaderTest": "durableOlderReceiptSurvivesANewerPendingSweepAndOwnerTakeover",
             "LeaseExpiryWorkerTest": "completedEmptyWindowWaitsForTheIdleIntervalBeforePublishingAgain",
             "PhysicalCompactionWaiterTest": "cancellationDetachesTheRpcButRetainsAdmissionUntilTheRealReadDrains",
@@ -690,7 +692,8 @@ class M5J52ReportTest(unittest.TestCase):
         for class_name, method in (
                 ("PhysicalGcSummaryCycleTest", "defaultZeroCountersAreNotACompletedZeroRevisionSweep"),
                 ("J52PhysicalCompactIT", "physicalRpcWaitsForAnOldPinThenConfirmsEveryEligibleVersionInBothLayouts"),
-                ("J52HistoryCollectionIT", "boundsKeyEnumerationToOneDurableBucketInBothLayouts")):
+                ("J52HistoryCollectionIT", "boundsKeyEnumerationToOneDurableBucketInBothLayouts"),
+                ("CompactForwarderTest", "logicalReceiptWaitsForPhysicalDrainAndCannotHideCleanupFailure")):
             task = json.loads(json.dumps(original))
             suite = next(test for test in task["tests"] if test["class"].endswith(class_name))
             suite["methods"].remove(method)
