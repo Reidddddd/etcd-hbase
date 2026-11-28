@@ -24,6 +24,46 @@ class GcCheckpointStoreTest {
   private static final GcCheckpoint.Plan PLAN = new GcCheckpoint.Plan(OPERATION, 5, 20, 16, REGISTRIES);
 
   @Test
+  void proofCursorSurvivesEncodingRefencingAndTakeoverButNotANewPlan() {
+    var store = new GcCheckpointStore(new MemoryRecords());
+    try (var scope = scope()) {
+      var held = claim(store, proposal(2, 1, PLAN), scope);
+      var proof = new SystemRecordClosure.Proof(key(8), ByteKey.copyOf(new byte[32]),
+          SystemRecordClosure.ProofStage.TARGET, 0, Optional.of(key(9)), 0, 0);
+      var paused = new SystemRecordClosure.Page(held.checkpoint().domain(), 0, 0,
+          Optional.empty(), false, 0, Optional.of(proof));
+      assertTrue(store.advance(held, paused, scope).join());
+      var takeover = assertInstanceOf(GcCheckpointStore.Held.class,
+          store.claim(proposal(3, 1, PLAN), scope).join());
+      assertEquals(Optional.of(proof), takeover.checkpoint().proof());
+      assertEquals(takeover.checkpoint(), GcCheckpoint.decode(takeover.checkpoint().encode()));
+      assertFalse(store.advance(held, paused, scope).join(), "the old owner cannot publish its proof cursor");
+      assertFalse(takeover.checkpoint().completion().covers(0, 0));
+      assertTrue(store.advance(takeover, new SystemRecordClosure.Page(takeover.checkpoint().domain(),
+          0, 0, Optional.empty(), true, 0), scope).join());
+      var resumed = claim(store, proposal(3, 1, PLAN), scope);
+      assertEquals(Optional.of(proof), resumed.checkpoint().proof());
+      var stronger = new GcCheckpoint.Plan(InvocationId.create(), 6, 30, 25, REGISTRIES);
+      var changed = claim(store, proposal(3, 1, stronger), scope);
+      assertTrue(changed.checkpoint().proof().isEmpty());
+    }
+  }
+
+  @Test
+  void aCompletedLowerBoundRemainsTrueWhileOtherShardsMoveToStrongerPlans() {
+    var completed = proposal(2, 1, PLAN).after(new SystemRecordClosure.Page(
+        SystemRecordClosure.Domain.MANIFEST, 0, 0, Optional.empty(), true, 0));
+    completed = completed.after(new SystemRecordClosure.Page(
+        SystemRecordClosure.Domain.MANIFEST, 0, 0, Optional.empty(), true, 0));
+    var stronger = new GcCheckpoint.Plan(InvocationId.create(), 6, 30, 25, REGISTRIES);
+    var moved = proposal(3, 1, stronger).resumeFrom(completed);
+    assertEquals(completed.completion(), moved.completion());
+    assertTrue(moved.completion().covers(16, 20));
+    assertFalse(moved.completion().covers(16, 21));
+    assertEquals(REGISTRIES, moved.plan().registries());
+  }
+
+  @Test
   void pendingPrefixSurvivesTakeoverAndCleanEofDoesNotPublishCompletion() {
     var store = new GcCheckpointStore(new MemoryRecords());
     try (var scope = scope()) {
@@ -176,7 +216,10 @@ class GcCheckpointStoreTest {
       assertEquals(checkpoint, GcCheckpoint.decode(checkpoint.encode()));
       assertTrue(checkpoint.encode().length() <= GcCheckpoint.MAX_ENCODED_BYTES);
       var fencing = new GcCheckpoint(checkpoint.tableGroupId(), domain, 3, 65_535, 65_536, PLAN,
-          checkpoint.position(), checkpoint.position(), GcCheckpoint.Phase.FENCING, 7, 2, false, 0, GcCheckpoint.Completion.none());
+          checkpoint.position(), checkpoint.position(), GcCheckpoint.Phase.FENCING, 7, 2, false, 0,
+          GcCheckpoint.Completion.none(), Optional.of(new SystemRecordClosure.Proof(
+              ByteKey.copyOf(new byte[GcCheckpoint.MAX_CURSOR_BYTES]), ByteKey.copyOf(new byte[32]),
+              SystemRecordClosure.ProofStage.AUXILIARY, 65_535, checkpoint.position().afterIdentity(), 0, 0)));
       assertEquals(GcCheckpoint.MAX_ENCODED_BYTES, fencing.encode().length());
       assertEquals(fencing, GcCheckpoint.decode(fencing.encode()));
     }
@@ -188,9 +231,11 @@ class GcCheckpointStoreTest {
   void rejectsUnknownPhaseMalformedCursorsUtf8AndTrailingBytes() {
     var checkpoint = proposal(3, 1, PLAN).after(page(false));
     byte[] valid = checkpoint.encode().bytes();
-    byte[] oldFormat = valid.clone();
-    oldFormat[3] = 2;
-    assertThrows(IllegalArgumentException.class, () -> GcCheckpoint.decode(ByteKey.copyOf(oldFormat)));
+    for (int version : new int[] {1, 2, 3}) {
+      byte[] oldFormat = valid.clone();
+      oldFormat[3] = (byte) version;
+      assertThrows(IllegalArgumentException.class, () -> GcCheckpoint.decode(ByteKey.copyOf(oldFormat)));
+    }
     int cursorLength = 4 + 4 + GROUP.length() + 3 * Integer.BYTES + 10 * Long.BYTES + 80 + 16 + 2;
     for (int value : new int[] {0, 3, 255}) {
       byte[] invalid = valid.clone();

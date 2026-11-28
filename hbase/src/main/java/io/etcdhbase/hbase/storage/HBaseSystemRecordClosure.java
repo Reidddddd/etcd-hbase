@@ -2,7 +2,8 @@ package io.etcdhbase.hbase.storage;
 
 import io.etcdhbase.core.bytes.ByteKey;
 import io.etcdhbase.core.commit.InvocationBinding;
-import io.etcdhbase.core.commit.ManifestRecordFormat;
+import io.etcdhbase.core.commit.SystemRecordClosure.Proof;
+import io.etcdhbase.core.error.CompletionFailures;
 import io.etcdhbase.core.commit.SystemRecordClosure.Domain;
 import io.etcdhbase.core.commit.SystemRecordClosure.Page;
 import io.etcdhbase.core.commit.SystemRecordEntry;
@@ -10,16 +11,11 @@ import io.etcdhbase.core.commit.SystemRecordPage;
 import io.etcdhbase.core.commit.SystemRecordRetirement;
 import io.etcdhbase.core.commit.SystemRecordStore;
 import io.etcdhbase.core.commit.SystemRecordType;
-import io.etcdhbase.core.commit.TransactionId;
 import io.etcdhbase.core.request.RequestScope;
-import io.etcdhbase.hbase.codec.CommitDecisionMessages;
-import io.etcdhbase.hbase.codec.EventRevisionIndexMessages;
 import io.etcdhbase.hbase.codec.InvocationMessages;
-import java.nio.ByteBuffer;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
-import java.util.function.Predicate;
 
 /** Enumerates bounded retirement pages and proves the complete surviving direct reference set. */
 public final class HBaseSystemRecordClosure implements io.etcdhbase.core.commit.SystemRecordClosure {
@@ -59,7 +55,7 @@ public final class HBaseSystemRecordClosure implements io.etcdhbase.core.commit.
       int maximumRecords, SystemRecordRetirement.Permit permit, RequestScope scope) {
     validatePage(domain, bucket, afterIdentity, maximumRecords, permit, scope);
     return authority.validate(permit, scope).thenCompose(ignored -> records.scanBucket(domain.recordType(), bucket,
-        afterIdentity, maximumRecords, MAX_SCAN_BYTES, scope)).thenCompose(page -> {
+        afterIdentity, maximumRecords, scanBytes(domain), scope)).thenCompose(page -> {
           CompletableFuture<Void> chain = CompletableFuture.completedFuture(null);
           for (var entry : page.entries()) {
             chain = chain.thenCompose(ignored -> retirement.fenceForGc(domain.recordType(), entry.identity(), permit, scope));
@@ -69,15 +65,34 @@ public final class HBaseSystemRecordClosure implements io.etcdhbase.core.commit.
         });
   }
 
-  /** Collects a bounded domain page, retaining records while any reference or protection holds. */
+  @Override
   public CompletableFuture<Page> collect(Domain domain, int bucket, Optional<ByteKey> afterIdentity,
-      int maximumRecords, SystemRecordRetirement.Permit permit, RequestScope scope) {
+      Optional<Proof> proof, int maximumRecords, SystemRecordRetirement.Permit permit, RequestScope scope) {
     validatePage(domain, bucket, afterIdentity, maximumRecords, permit, scope);
-    var progress = new Progress(maximumRecords, afterIdentity);
+    var progress = new Progress(maximumRecords, afterIdentity, proof);
     return authority.validate(permit, scope).thenCompose(ignored ->
-        collectBucket(domain, bucket, afterIdentity, progress, permit, scope))
-        .thenApply(exhausted -> new Page(domain, progress.examined, progress.retired,
-            progress.lastIdentity, exhausted, progress.pending));
+        discardRetiredProof(domain, progress, scope)).thenCompose(ignored ->
+        collectBucket(domain, bucket, afterIdentity, progress, permit, scope)).handle((exhausted, failure) -> {
+          if (failure == null) return new Page(domain, progress.examined, progress.retired,
+              progress.lastIdentity, exhausted, progress.pending, progress.resume);
+          var cause = CompletionFailures.unwrapCompletion(failure);
+          if (cause instanceof ClosureReferenceProof.Paused paused) return new Page(domain, progress.examined,
+              progress.retired, progress.lastIdentity, false, progress.pending, Optional.of(paused.proof()));
+          throw new java.util.concurrent.CompletionException(cause);
+        });
+  }
+
+  private CompletableFuture<Void> discardRetiredProof(Domain domain, Progress progress, RequestScope scope) {
+    if (progress.resume.isEmpty()) return CompletableFuture.completedFuture(null);
+    // Retirement may have succeeded before a lost checkpoint CAS; an absent target needs no proof.
+    return records.read(domain.recordType(), progress.resume.orElseThrow().target(), scope).thenAccept(found -> {
+      if (found.isEmpty()) progress.resume = Optional.empty();
+    });
+  }
+
+  private static long scanBytes(Domain domain) {
+    // A prepared auxiliary payload may itself be 8 MiB, before its envelope and identity.
+    return domain == Domain.AUXILIARY ? 16L << 20 : MAX_SCAN_BYTES;
   }
 
   private void validatePage(Domain domain, int bucket, Optional<ByteKey> afterIdentity,
@@ -97,7 +112,7 @@ public final class HBaseSystemRecordClosure implements io.etcdhbase.core.commit.
       Progress progress, SystemRecordRetirement.Permit permit, RequestScope scope) {
     requireActive(scope);
     if (progress.remainingRows == 0) return CompletableFuture.completedFuture(false);
-    return records.scanBucket(domain.recordType(), bucket, after, progress.remainingRows, MAX_SCAN_BYTES, scope)
+    return records.scanBucket(domain.recordType(), bucket, after, progress.remainingRows, scanBytes(domain), scope)
         .thenComposeAsync(page -> collectEntries(domain, page, progress, permit, scope).thenCompose(ignored -> {
           progress.remainingRows = Math.max(0, progress.remainingRows - Math.toIntExact(page.physicalRows()));
           page.lastIdentity().ifPresent(identity -> progress.lastIdentity = Optional.of(identity));
@@ -112,11 +127,15 @@ public final class HBaseSystemRecordClosure implements io.etcdhbase.core.commit.
     for (var entry : page.entries()) {
       chain = chain.thenCompose(ignored -> {
         requireActive(scope);
-        progress.examined++;
-        if (domain == Domain.INVOCATION) {
-          return closeWindow(entry, progress, permit, scope);
-        }
-        return collectRecord(domain, entry, progress, permit, scope);
+        var work = domain == Domain.INVOCATION ? closeWindow(entry, progress, permit, scope)
+            : collectRecord(domain, entry, progress, permit, scope);
+        return work.thenRun(() -> {
+          progress.examined++;
+          progress.lastIdentity = Optional.of(entry.identity());
+          if (progress.resume.filter(proof -> proof.target().equals(entry.identity())).isPresent()) {
+            progress.resume = Optional.empty();
+          }
+        });
       });
     }
     return chain;
@@ -143,140 +162,49 @@ public final class HBaseSystemRecordClosure implements io.etcdhbase.core.commit.
 
   private CompletableFuture<Void> collectRecord(Domain domain, SystemRecordEntry entry, Progress progress,
       SystemRecordRetirement.Permit permit, RequestScope scope) {
-    return targetForCollection(domain, entry, progress.proof, scope).thenCompose(target -> {
+    var saved = progress.resume.filter(proof -> proof.target().equals(entry.identity()));
+    var proof = new ClosureReferenceProof(records, bucketCount, entry, saved, progress.proofBudget);
+    var decoded = SystemRecordGcTarget.decode(domain.recordType(), entry);
+    return proof.bounds(decoded, scope).thenCompose(target -> {
       if (target.revision() >= permit.safeRevision() || target.sequence() >= permit.safeSequence()) {
         return CompletableFuture.completedFuture(null);
       }
-      return isReferenced(domain, entry, target, permit, progress.proof, scope).thenCompose(referenced -> {
-        if (referenced) {
-          progress.pending++;
-          return CompletableFuture.completedFuture(null);
-        }
-        return retirement.retire(domain.recordType(), entry.identity(), entry.value(), permit,
-            SystemRecordRetirement.Reason.UNREFERENCED_CLOSURE, scope).thenAccept(outcome -> {
-              if (outcome.retiredNow() || outcome.alreadyRetired()) progress.retired++;
-              else progress.pending++;
-            });
-      });
-    });
-  }
-
-  private CompletableFuture<SystemRecordGcTarget> targetForCollection(Domain domain, SystemRecordEntry entry,
-      ProofBudget budget, RequestScope scope) {
-    var target = SystemRecordGcTarget.decode(domain.recordType(), entry);
-    if (target.revision() != 0 || target.sequence() != 0) return CompletableFuture.completedFuture(target);
-    // Child pages have no counters. Their current immutable root or permanent invocation supplies
-    // the window; an unrelated, still-readable transaction must not block old-target completion.
-    var root = ByteKey.copyOf(ByteBuffer.allocate(17).put(target.transaction().bytes())
-        .put(ManifestRecordFormat.MANIFEST_ROOT).array());
-    return records.read(SystemRecordType.MANIFEST, root, scope).thenCompose(found -> found.isPresent()
-        ? CompletableFuture.completedFuture(SystemRecordGcTarget.decode(SystemRecordType.MANIFEST,
-            new SystemRecordEntry(root, found.orElseThrow())))
-        : invocationTarget(target.transaction(), 0, Optional.empty(), budget, scope)
-            .thenApply(bounds -> bounds.orElse(target)));
-  }
-
-  private CompletableFuture<Optional<SystemRecordGcTarget>> invocationTarget(TransactionId transaction,
-      int bucket, Optional<ByteKey> after, ProofBudget budget, RequestScope scope) {
-    requireActive(scope);
-    if (bucket == bucketCount) return CompletableFuture.completedFuture(Optional.empty());
-    budget.reserveScan();
-    return records.scanBucket(SystemRecordType.INVOCATION, bucket, after, 1024, MAX_SCAN_BYTES, scope)
-        .thenComposeAsync(page -> {
-          budget.charge(page);
-          for (var entry : page.entries()) {
-            var binding = InvocationMessages.decode(entry.value().bytes());
-            SystemRecordReferences.requireIdentity(entry.identity(), ByteKey.copyOf(binding.invocationId().bytes()));
-            if (binding.transactionId().equals(transaction)) {
-              return CompletableFuture.completedFuture(Optional.of(SystemRecordGcTarget.prepared(
-                  transaction, binding.baseRevision(), binding.baseSequence())));
+      var baseline = domain == Domain.LEASE_STATE || domain == Domain.LEASE_BINDING
+          ? isLeaseBaseline(domain, entry, permit, scope) : CompletableFuture.completedFuture(false);
+      return baseline.thenCompose(retain -> retain ? CompletableFuture.completedFuture(null)
+          : authority.validate(permit, scope).thenCompose(protections -> {
+            if (protections.stream().anyMatch(protection -> protection.transactionId()
+                .filter(transaction -> target.transaction().filter(transaction::equals).isPresent()).isPresent()
+                || protection.rootIdentity().filter(entry.identity()::equals).isPresent())) {
+              progress.pending++;
+              return CompletableFuture.completedFuture(null);
             }
-          }
-          return page.exhausted() ? invocationTarget(transaction, bucket + 1, Optional.empty(), budget, scope)
-              : invocationTarget(transaction, bucket, page.lastIdentity(), budget, scope);
-        });
-  }
-
-  private CompletableFuture<Boolean> isReferenced(Domain domain, SystemRecordEntry entry,
-      SystemRecordGcTarget target, SystemRecordRetirement.Permit permit, ProofBudget budget, RequestScope scope) {
-    return authority.validate(permit, scope).thenCompose(protections -> {
-      if (protections.stream().anyMatch(protection -> protection.transactionId()
-          .filter(target.transaction()::equals).isPresent()
-              || protection.rootIdentity().filter(entry.identity()::equals).isPresent())) {
-        return CompletableFuture.completedFuture(true);
-      }
-      return scanForReference(SystemRecordType.INVOCATION, reference -> {
-        var binding = InvocationMessages.decode(reference.value().bytes());
-        SystemRecordReferences.requireIdentity(reference.identity(), ByteKey.copyOf(binding.invocationId().bytes()));
-        return binding.transactionId().equals(target.transaction())
-            && binding.state() != InvocationBinding.State.WINDOW_CLOSED
-            && binding.state() != InvocationBinding.State.NOT_SELECTED;
-      }, budget, scope).thenCompose(found -> found ? CompletableFuture.completedFuture(true)
-          : scanRecordEdges(domain, entry, target, permit, budget, scope));
+            return proof.referenced(domain, target, permit, scope).thenCompose(referenced -> {
+              if (referenced) {
+                progress.pending++;
+                return CompletableFuture.completedFuture(null);
+              }
+              return retirement.retire(domain.recordType(), entry.identity(), entry.value(), permit,
+                  SystemRecordRetirement.Reason.UNREFERENCED_CLOSURE, scope).thenAccept(outcome -> {
+                    if (outcome.retiredNow() || outcome.alreadyRetired()) progress.retired++;
+                    else progress.pending++;
+                  });
+            });
+          }));
     });
   }
 
-  private CompletableFuture<Boolean> scanRecordEdges(Domain domain, SystemRecordEntry entry,
-      SystemRecordGcTarget target, SystemRecordRetirement.Permit permit, ProofBudget budget,
-      RequestScope scope) {
-    return scanForReference(SystemRecordType.DECISION, reference -> {
-      var decision = CommitDecisionMessages.decode(reference.value().bytes());
-      SystemRecordGcTarget.requireSequenceIdentity(reference.identity(), decision.sequence());
-      return domain == Domain.MANIFEST && decision.manifestRoot().equals(entry.identity())
-          || decision.transactionId().equals(target.transaction())
-              && (decision.revision() >= permit.safeRevision() || decision.sequence() >= permit.safeSequence());
-    }, budget, scope).thenCompose(found -> found ? CompletableFuture.completedFuture(true)
-        : scanIndexEdges(domain, entry, budget, scope));
-  }
-
-  private CompletableFuture<Boolean> scanIndexEdges(Domain domain, SystemRecordEntry entry,
-      ProofBudget budget, RequestScope scope) {
-    return scanForReference(SystemRecordType.EVENT_REVISION_INDEX, reference -> {
-      var index = EventRevisionIndexMessages.decode(reference.value().bytes());
-      SystemRecordGcTarget.requireSequenceIdentity(reference.identity(), index.decision().revision());
-      return switch (domain) {
-        case DECISION -> index.decision().sequence()
-            == java.nio.ByteBuffer.wrap(entry.identity().bytes()).getLong();
-        case MANIFEST -> index.decision().manifestRoot().equals(entry.identity())
-            || index.events().identity().equals(entry.identity());
-        default -> false;
-      };
-    }, budget, scope).thenCompose(found -> found ? CompletableFuture.completedFuture(true)
-        : scanManifestEdges(domain, entry, budget, scope));
-  }
-
-  private CompletableFuture<Boolean> scanManifestEdges(Domain domain, SystemRecordEntry entry,
-      ProofBudget budget, RequestScope scope) {
-    return scanForReference(SystemRecordType.MANIFEST,
-        reference -> SystemRecordReferences.manifestReferences(reference, domain.recordType(), entry.identity()),
-        budget, scope).thenCompose(found -> {
-          if (found || domain != Domain.RESULT) return CompletableFuture.completedFuture(found);
-          return scanForReference(SystemRecordType.RESULT,
-              reference -> SystemRecordReferences.resultReferences(reference, entry.identity()), budget, scope);
+  private CompletableFuture<Boolean> isLeaseBaseline(Domain domain, SystemRecordEntry entry,
+      SystemRecordRetirement.Permit permit, RequestScope scope) {
+    var version = LeaseHistoryGcVersion.decode(domain.recordType(), entry);
+    return records.latestAtOrBefore(domain.recordType(), version.route(), permit.safeSequence(), scope)
+        .thenApply(found -> {
+          var baseline = found.orElseThrow(() -> new IllegalStateException("Lease history baseline is missing"));
+          var current = LeaseHistoryGcVersion.decode(domain.recordType(), baseline);
+          if (!current.route().equals(version.route()) || current.sequence() > permit.safeSequence()
+              || current.sequence() < version.sequence()) throw new IllegalArgumentException("invalid Lease baseline");
+          return current.sequence() == version.sequence();
         });
-  }
-
-  private CompletableFuture<Boolean> scanForReference(SystemRecordType type,
-      Predicate<SystemRecordEntry> references, ProofBudget budget, RequestScope scope) {
-    return scanReferenceBucket(type, 0, Optional.empty(), references, budget, scope);
-  }
-
-  private CompletableFuture<Boolean> scanReferenceBucket(SystemRecordType type, int bucket,
-      Optional<ByteKey> after, Predicate<SystemRecordEntry> references, ProofBudget budget,
-      RequestScope scope) {
-    requireActive(scope);
-    if (bucket == bucketCount) return CompletableFuture.completedFuture(false);
-    budget.reserveScan();
-    return records.scanBucket(type, bucket, after, 1024, MAX_SCAN_BYTES, scope).thenComposeAsync(page -> {
-      budget.charge(page);
-      for (var entry : page.entries()) {
-        // Corrupt references abort the page. They must never become evidence of absence.
-        if (references.test(entry)) return CompletableFuture.completedFuture(true);
-      }
-      return page.exhausted()
-          ? scanReferenceBucket(type, bucket + 1, Optional.empty(), references, budget, scope)
-          : scanReferenceBucket(type, bucket, page.lastIdentity(), references, budget, scope);
-    });
   }
 
   private static void requireActive(RequestScope scope) {
@@ -286,36 +214,20 @@ public final class HBaseSystemRecordClosure implements io.etcdhbase.core.commit.
   }
 
   private static final class Progress {
-    private final ProofBudget proof = new ProofBudget();
+    private final ClosureReferenceProof.Budget proofBudget = new ClosureReferenceProof.Budget();
+    private Optional<Proof> resume;
     private int remainingRows;
     private Optional<ByteKey> lastIdentity;
     private int examined;
     private int retired;
     private int pending;
 
-    private Progress(int maximumRows, Optional<ByteKey> after) {
+    private Progress(int maximumRows, Optional<ByteKey> after, Optional<Proof> resume) {
+      this.resume = resume;
       remainingRows = maximumRows;
       lastIdentity = after;
     }
 
   }
 
-  /** A failed proof has no resumable retirement checkpoint; retry with an appropriate smaller page. */
-  private static final class ProofBudget {
-    private int scans;
-    private long rows;
-    private long bytes;
-
-    private void reserveScan() {
-      if (++scans > 8192) throw new IllegalStateException("closure proof scan budget exceeded");
-    }
-
-    private void charge(SystemRecordPage page) {
-      rows = Math.addExact(rows, page.physicalRows());
-      bytes = Math.addExact(bytes, page.encodedBytes());
-      if (rows > 65536 || bytes > (64L << 20)) {
-        throw new IllegalStateException("closure proof record budget exceeded");
-      }
-    }
-  }
 }

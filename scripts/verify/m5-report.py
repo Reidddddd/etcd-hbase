@@ -527,6 +527,10 @@ J52_REQUIRED_TESTS = {
         'publicStoreApiCannotBypassTheClosureDecision',
     },
     ('hbase', 'surefire', 'io.etcdhbase.hbase.storage.HBaseSystemRecordClosureTest'): {
+        'orphanProofBeyondTheRowBudgetResumesAcrossWorkerRecreation',
+        'retiredTargetAfterALostCheckpointCasDiscardsItsSavedProof',
+        'auxiliaryDirectoryAndPageProtectTheirActualChildren',
+        'auxiliaryScanIncludesTheEnvelopeOutsideTheMaximumPayload',
         'newerManifestPagesUseRootOrPermanentInvocationBoundsWithoutBlockingOldCompletion',
         'exactRootProtectionCountsAsPendingEvenAboveNumericFloors',
         'changedRetirementOutcomeRemainsPending',
@@ -563,6 +567,7 @@ J52_REQUIRED_TESTS = {
         'durableRegistryDamageRejectsAnAlreadyIssuedPermit',
     },
     ('hbase', 'failsafe', 'io.etcdhbase.hbase.storage.HBaseSystemRecordClosureIT'): {
+        'auxiliaryClosureReleasesOldLeaseVersionsWhileKeepingSequenceBaselines',
         'keepsAReferencedManifestAndCollectsAnUnreferencedOne',
         'corruptReferenceStopsPageWithoutRetirement',
         'manifestPagesAndRootsProtectRealCandidateEventAndResultRecords',
@@ -580,6 +585,8 @@ J52_REQUIRED_TESTS = {
     },
 
     ('core', 'surefire', 'io.etcdhbase.core.commit.GcCheckpointStoreTest'): {
+        'proofCursorSurvivesEncodingRefencingAndTakeoverButNotANewPlan',
+        'aCompletedLowerBoundRemainsTrueWhileOtherShardsMoveToStrongerPlans',
         'rejectsNegativePendingAndInvalidCompletionReceipts',
         'pendingPrefixSurvivesTakeoverAndCleanEofDoesNotPublishCompletion',
         'completionSurvivesRestartStrongerCompactAndOwnerTakeover',
@@ -596,6 +603,7 @@ J52_REQUIRED_TESTS = {
         'rejectsRowValueShardMismatchInClaimAndRead',
     },
     ('server', 'surefire', 'io.etcdhbase.server.commit.GcCheckpointCycleTest'): {
+        'savedProofResumesAndOnlySuccessfulDrainCanPublishItsContinuation',
         'checkpointWaitsForPhysicalProducerAndCleanupBeforeMetadataCas',
         'failedProducerOrCleanupCannotPublishCheckpointProgress',
         'durableOwnerChangeDuringDrainCannotAdvanceEvenWithAnUnchangedLocalToken',

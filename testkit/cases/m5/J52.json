@@ -290,6 +290,10 @@
       "kind": "surefire",
       "class": "io.etcdhbase.hbase.storage.HBaseSystemRecordClosureTest",
       "methods": [
+        "orphanProofBeyondTheRowBudgetResumesAcrossWorkerRecreation",
+        "retiredTargetAfterALostCheckpointCasDiscardsItsSavedProof",
+        "auxiliaryDirectoryAndPageProtectTheirActualChildren",
+        "auxiliaryScanIncludesTheEnvelopeOutsideTheMaximumPayload",
         "retainsCandidateReferencedByManifestPage",
         "retainsEventReferencedByEventPage",
         "retainsResultReferencedByManifestRoot",
@@ -336,6 +340,7 @@
       "kind": "failsafe",
       "class": "io.etcdhbase.hbase.storage.HBaseSystemRecordClosureIT",
       "methods": [
+        "auxiliaryClosureReleasesOldLeaseVersionsWhileKeepingSequenceBaselines",
         "keepsAReferencedManifestAndCollectsAnUnreferencedOne",
         "corruptReferenceStopsPageWithoutRetirement",
         "manifestPagesAndRootsProtectRealCandidateEventAndResultRecords"
@@ -360,6 +365,8 @@
       "module": "core",
       "class": "io.etcdhbase.core.commit.GcCheckpointStoreTest",
       "methods": [
+        "proofCursorSurvivesEncodingRefencingAndTakeoverButNotANewPlan",
+        "aCompletedLowerBoundRemainsTrueWhileOtherShardsMoveToStrongerPlans",
         "durableScanAndFenceCursorsMustBelongToTheNamedBucket",
         "initialLeaseAndTakeoverRequireTheWholeDurableFencePass",
         "wideningBoundsDuringOneCompactDoesNotResetAnUnfinishedSweep",
@@ -381,6 +388,7 @@
       "module": "server",
       "class": "io.etcdhbase.server.commit.GcCheckpointCycleTest",
       "methods": [
+        "savedProofResumesAndOnlySuccessfulDrainCanPublishItsContinuation",
         "failedFencePageCannotAdvanceOrStartRetirement",
         "metadataLeaseRunsOnlyTheFencePhaseBeforeCollection",
         "resumedSweepUsesOnlyANarrowerDerivativeOfTheFreshAuthority",

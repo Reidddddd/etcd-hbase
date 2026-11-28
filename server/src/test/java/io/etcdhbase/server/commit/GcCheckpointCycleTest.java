@@ -88,6 +88,67 @@ class GcCheckpointCycleTest {
     }
   }
 
+  @Test
+  void savedProofResumesAndOnlySuccessfulDrainCanPublishItsContinuation() throws Exception {
+    for (int failureStage = 0; failureStage < 3; failureStage++) {
+      reset(checkpoints, closure);
+      selected();
+      var permit = permit();
+      var saved = new SystemRecordClosure.Proof(ByteKey.copyOf(new byte[] {8}), PROFILE,
+          SystemRecordClosure.ProofStage.INVOCATION, 0, Optional.empty(), 2, 2);
+      var next = new SystemRecordClosure.Proof(saved.target(), saved.digest(), saved.stage(),
+          0, Optional.of(ByteKey.copyOf(new byte[] {9})), 2, 2);
+      var paused = new SystemRecordClosure.Page(SystemRecordClosure.Domain.MANIFEST,
+          0, 0, Optional.empty(), false, 0, Optional.of(next));
+      var physical = new CompletableFuture<Void>();
+      var cleanup = new CompletableFuture<Void>();
+      var cycle = proofCycle(permit, saved, paused, physical, cleanup);
+      try (var scope = scope()) {
+        for (int shard = 0; shard < 8; shard++) cycle.run(scope).join();
+        var result = cycle.run(scope);
+        verify(checkpoints, never()).advance(any(), any(), any());
+        if (failureStage == 1) physical.completeExceptionally(new IllegalStateException("producer failure"));
+        else physical.complete(null);
+        assertFalse(result.isDone());
+        if (failureStage == 2) cleanup.completeExceptionally(new IllegalStateException("cleanup failure"));
+        else cleanup.complete(null);
+        if (failureStage == 0) {
+          assertEquals(GcCheckpointWorker.Outcome.PROGRESSED, result.join());
+          verify(checkpoints).advance(any(), same(paused), same(scope));
+        } else {
+          assertThrows(java.util.concurrent.CompletionException.class, result::join);
+          verify(checkpoints, never()).advance(any(), any(), any());
+        }
+      }
+    }
+  }
+
+  private GcCheckpointCycle proofCycle(SystemRecordRetirement.Permit permit, SystemRecordClosure.Proof saved,
+      SystemRecordClosure.Page paused, CompletableFuture<Void> physical, CompletableFuture<Void> cleanup) {
+    when(coordinator.authorizeSystemRecords(any(), same(retention), any(), any(), any()))
+        .thenReturn(CompletableFuture.completedFuture(permit));
+    when(checkpoints.claim(any(), any())).thenAnswer(call -> {
+      GcCheckpoint proposed = call.getArgument(0);
+      if (proposed.domain() != SystemRecordClosure.Domain.MANIFEST) {
+        return CompletableFuture.completedFuture(new GcCheckpointStore.Superseded(proposed));
+      }
+      var held = new GcCheckpoint(proposed.tableGroupId(), proposed.domain(), proposed.maintenanceEpoch(),
+          proposed.bucket(), proposed.bucketCount(), proposed.plan(), GcCheckpoint.Position.start(),
+          GcCheckpoint.Position.start(), GcCheckpoint.Phase.SCANNING, 1, 0, false, 0,
+          GcCheckpoint.Completion.none(), Optional.of(saved));
+      return CompletableFuture.completedFuture(new GcCheckpointStore.Held(held, held.encode()));
+    });
+    when(closure.collect(eq(SystemRecordClosure.Domain.MANIFEST), eq(0), eq(Optional.empty()),
+        eq(Optional.of(saved)), eq(1), same(permit), any())).thenAnswer(call -> {
+          RequestScope page = call.getArgument(6);
+          page.trackPhysicalProducer(physical);
+          page.registerScopedCleanup(() -> {}, cleanup);
+          return CompletableFuture.completedFuture(paused);
+        });
+    when(checkpoints.advance(any(), any(), any())).thenReturn(CompletableFuture.completedFuture(true));
+    return cycle(budgets(256L << 20));
+  }
+
   private void collectWithDrain(CompletableFuture<Void> physical, CompletableFuture<Void> cleanup) {
     selected();
     var permit = permit();

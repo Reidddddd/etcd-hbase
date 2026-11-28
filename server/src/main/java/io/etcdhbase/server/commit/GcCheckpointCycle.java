@@ -122,7 +122,10 @@ final class GcCheckpointCycle {
       boolean fencing = acquired.checkpoint().phase() == GcCheckpoint.Phase.FENCING;
       var page = fencing
           ? closure.fence(domain, bucket, acquired.checkpoint().fencePosition().afterIdentity(), pageRecords, pagePermit, scope)
-          : closure.collect(domain, bucket, acquired.checkpoint().position().afterIdentity(), pageRecords, pagePermit, scope);
+          : acquired.checkpoint().proof().isEmpty()
+              ? closure.collect(domain, bucket, acquired.checkpoint().position().afterIdentity(), pageRecords, pagePermit, scope)
+              : closure.collect(domain, bucket, acquired.checkpoint().position().afterIdentity(),
+                  acquired.checkpoint().proof(), pageRecords, pagePermit, scope);
       return page.thenApply(completed -> new Collected(token, acquired, completed));
     });
   }

@@ -169,9 +169,9 @@ class GcCheckpointCycleIT {
           return delegate.fence(domain, bucket, after, maximumRecords, permit, scope);
         }
         @Override public java.util.concurrent.CompletableFuture<Page> collect(Domain domain, int bucket,
-            Optional<ByteKey> after, int maximumRecords, io.etcdhbase.core.commit.SystemRecordRetirement.Permit permit,
-            RequestScope scope) {
-          return delegate.collect(domain, bucket, after, maximumRecords, permit, scope).thenCompose(page -> {
+            Optional<ByteKey> after, Optional<Proof> proof, int maximumRecords,
+            io.etcdhbase.core.commit.SystemRecordRetirement.Permit permit, RequestScope scope) {
+          return delegate.collect(domain, bucket, after, proof, maximumRecords, permit, scope).thenCompose(page -> {
             if (domain == Domain.EVENT && bucket == 0 && after.isEmpty() && released.compareAndSet(false, true)) {
               pin.close();
               return pin.releaseCompletion().toCompletableFuture().thenApply(ignored -> page);

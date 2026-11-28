@@ -51,7 +51,7 @@ public final class GcCheckpointStore {
     if (proposed.phase() != GcCheckpoint.Phase.FENCING || proposed.exhausted()
         || proposed.position().afterIdentity().isPresent() || proposed.fencePosition().afterIdentity().isPresent()
         || proposed.completedPages() != 0 || proposed.sweep() != 0 || proposed.pendingRecords() != 0
-        || !proposed.completion().equals(GcCheckpoint.Completion.none())) {
+        || !proposed.completion().equals(GcCheckpoint.Completion.none()) || proposed.proof().isPresent()) {
       throw new IllegalArgumentException("a GC lease proposal must start with an empty fence pass");
     }
     return claim(proposed, scope, 0);
@@ -132,6 +132,13 @@ public final class GcCheckpointStore {
   }
 
   private void requireCursorShard(GcCheckpoint checkpoint) {
+    checkpoint.proof().ifPresent(proof -> {
+      if (records.bucket(checkpoint.domain().recordType(), proof.target()) != checkpoint.bucket()
+          || proof.afterIdentity().filter(identity -> records.bucket(proof.stage().source(), identity)
+              != proof.bucket()).isPresent()) {
+        throw new IllegalArgumentException("GC proof cursor belongs to another bucket");
+      }
+    });
     for (var position : java.util.List.of(checkpoint.position(), checkpoint.fencePosition())) {
       position.afterIdentity().ifPresent(identity -> {
         if (records.bucket(checkpoint.domain().recordType(), identity) != checkpoint.bucket()) {
