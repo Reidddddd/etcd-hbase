@@ -1,9 +1,9 @@
 package io.etcdhbase.hbase.storage;
 
 import io.etcdhbase.core.bytes.ByteKey;
-import io.etcdhbase.core.commit.ResultDirectory;
 import io.etcdhbase.core.commit.InvocationBinding;
 import io.etcdhbase.core.commit.ManifestRecordFormat;
+import io.etcdhbase.core.commit.ResultDirectory;
 import io.etcdhbase.core.commit.SystemRecordClosure.Domain;
 import io.etcdhbase.core.commit.SystemRecordClosure.Proof;
 import io.etcdhbase.core.commit.SystemRecordClosure.ProofStage;
