@@ -49,6 +49,8 @@ import java.time.Duration;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 
 class HBaseSystemRecordClosureTest {
@@ -109,6 +111,67 @@ class HBaseSystemRecordClosureTest {
       org.junit.jupiter.api.Assertions.assertInstanceOf(SystemRecordGcAuthority.PublicationInFlight.class,
           failure.getCause());
     }
+  }
+
+  @Test
+  void aPublicationAfterReferenceScanningPreservesProofAcrossWorkerRecreation() {
+    try (var scope = RequestScope.withTimeout(Duration.ofMinutes(1))) {
+      var records = mock(SystemRecordStore.class);
+      var retirement = mock(HBaseSystemRecordStore.class);
+      var target = candidateEntry();
+      var scans = stubCandidateWithInvocationGuards(records, target, scope);
+      when(retirement.retire(any(), any(), any(), any(), any(), eq(scope)))
+          .thenReturn(CompletableFuture.failedFuture(new SystemRecordGcAuthority.PublicationInFlight()))
+          .thenReturn(CompletableFuture.completedFuture(new SystemRecordRetirement.Outcome(true, false, 0)));
+      var paused = closure(records, retirement, DIGEST, 1).collect(SystemRecordClosure.Domain.CANDIDATE,
+          0, Optional.empty(), 1, permit(scope), scope).join();
+      assertFalse(paused.exhausted());
+      assertEquals(0, paused.examined());
+      assertEquals(0, paused.retired());
+      assertTrue(paused.lastIdentity().isEmpty());
+      assertTrue(paused.proof().isPresent());
+      assertEquals(1, scans.get());
+      var resumed = closure(records, retirement, DIGEST, 1).collect(SystemRecordClosure.Domain.CANDIDATE,
+          0, Optional.empty(), paused.proof(), 1, permit(scope), scope).join();
+      assertTrue(resumed.exhausted());
+      assertEquals(1, resumed.examined());
+      assertEquals(1, resumed.retired());
+      assertTrue(resumed.proof().isEmpty());
+      assertEquals(1, scans.get(), "confirmed invocation absence must survive a publication and a new worker");
+    }
+  }
+
+  @Test
+  void anAuthorityFailureAfterReferenceScanningCannotPublishProof() {
+    try (var scope = RequestScope.withTimeout(Duration.ofMinutes(1))) {
+      var records = mock(SystemRecordStore.class);
+      var retirement = mock(HBaseSystemRecordStore.class);
+      stubCandidateWithInvocationGuards(records, candidateEntry(), scope);
+      var mismatch = new IllegalStateException("authority changed");
+      when(retirement.retire(any(), any(), any(), any(), any(), eq(scope)))
+          .thenReturn(CompletableFuture.failedFuture(mismatch));
+      var failure = org.junit.jupiter.api.Assertions.assertThrows(CompletionException.class,
+          () -> closure(records, retirement, DIGEST, 1).collect(SystemRecordClosure.Domain.CANDIDATE,
+              0, Optional.empty(), 1, permit(scope), scope).join());
+      org.junit.jupiter.api.Assertions.assertSame(mismatch, failure.getCause());
+    }
+  }
+
+  private static AtomicInteger stubCandidateWithInvocationGuards(SystemRecordStore records,
+      SystemRecordEntry target, RequestScope scope) {
+    stubEmptyScans(records, scope);
+    when(records.scanBucket(eq(SystemRecordType.CANDIDATE), eq(0), any(), anyInt(), anyLong(), eq(scope)))
+        .thenReturn(CompletableFuture.completedFuture(page(target)));
+    when(records.read(SystemRecordType.CANDIDATE, target.identity(), scope))
+        .thenReturn(CompletableFuture.completedFuture(Optional.of(target.value())));
+    var scans = new AtomicInteger();
+    when(records.scanBucket(eq(SystemRecordType.INVOCATION), eq(0), any(), anyInt(), anyLong(), eq(scope)))
+        .thenAnswer(call -> {
+          scans.incrementAndGet();
+          return CompletableFuture.completedFuture(new SystemRecordPage(List.of(),
+              Optional.of(ByteKey.copyOf(new byte[16])), true, 1024, 1024, 1));
+        });
+    return scans;
   }
 
   @Test

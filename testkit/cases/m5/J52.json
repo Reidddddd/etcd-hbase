@@ -317,7 +317,9 @@
         "resultPageChecksOnlyItsCanonicalDirectoryAndRejectsDifferentOrMalformedPreparations",
         "auxiliaryPayloadUsesPreparationRevisionEvenWhenItsSequenceIsOld",
         "aPublicationMidPagePreservesOnlyTheConfirmedPrefix",
-        "aPublicationBeforeTheFirstRecordCannotPublishAProgressPage"
+        "aPublicationBeforeTheFirstRecordCannotPublishAProgressPage",
+        "aPublicationAfterReferenceScanningPreservesProofAcrossWorkerRecreation",
+        "anAuthorityFailureAfterReferenceScanningCannotPublishProof"
       ]
     },
     {

@@ -32,6 +32,7 @@ final class ClosureReferenceProof {
   private final SystemRecordEntry target;
   private final ByteKey digest;
   private final Budget budget;
+  private final long initialRows;
   private int stage;
   private int bucket;
   private Optional<ByteKey> after;
@@ -44,6 +45,7 @@ final class ClosureReferenceProof {
     this.buckets = buckets;
     this.target = target;
     this.budget = budget;
+    initialRows = budget.rows;
     digest = digest(target.value());
     var saved = resume.orElseGet(() -> new Proof(target.identity(), digest, ProofStage.TARGET,
         0, Optional.empty(), 0, 0));
@@ -187,6 +189,15 @@ final class ClosureReferenceProof {
           } else after = page.lastIdentity();
           return scan(source, predicate, scope);
         });
+  }
+
+  Optional<Proof> publicationResume() {
+    if (budget.rows == initialRows) return Optional.empty();
+    // Reuse confirmed source scans under the checkpoint's frozen plan. If all stages finished,
+    // conservatively repeat the last stage; there is no serialized terminal proof stage.
+    var sources = ProofStage.values();
+    var savedStage = sources[Math.min(stage, sources.length - 1)];
+    return Optional.of(new Proof(target.identity(), digest, savedStage, bucket, after, revision, sequence));
   }
 
   private static InvocationBinding invocation(SystemRecordEntry entry) {

@@ -534,6 +534,8 @@ J52_REQUIRED_TESTS = {
         'auxiliaryPayloadUsesPreparationRevisionEvenWhenItsSequenceIsOld',
         'aPublicationMidPagePreservesOnlyTheConfirmedPrefix',
         'aPublicationBeforeTheFirstRecordCannotPublishAProgressPage',
+        'aPublicationAfterReferenceScanningPreservesProofAcrossWorkerRecreation',
+        'anAuthorityFailureAfterReferenceScanningCannotPublishProof',
         'orphanProofBeyondTheRowBudgetResumesAcrossWorkerRecreation',
         'retiredTargetAfterALostCheckpointCasDiscardsItsSavedProof',
         'auxiliaryDirectoryAndPageProtectTheirActualChildren',
