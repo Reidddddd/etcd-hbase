@@ -126,3 +126,5 @@ J52 结果查询回归额外登记 `M3RuntimeIT.longDeadlinePutAndTxnResolveThei
 长 deadline 回归保持在既有扫描排队等待的 5 分钟启动上限内，仍显著超过 pin lease，保留对提交后错误拒绝结果的区分能力。主线接受 10 分钟 RPC 配置却将它直接作为扫描排队上限的装配不一致单独跟踪，不由此结果窗口切片扩大修改范围。
 
 J52.2b 的新增回归登记到同一 selector 与 required-method 校验：覆盖分域下界的保留、证明游标的编解码/接管、超出单页行数的续扫、退休成功但 checkpoint 未落盘、producer/清理失败，以及真实 HBase 中辅助引用逐层解除和 Lease sequence 基线保留。新增测试尚待当前 head 的 GitHub CI 执行；未在本地运行。
+
+正在选择中的发布仍禁止新的退休 mutation。若它在 collection 页处理途中出现，已完整确认的前缀可返回非 EOF 页面，由原有 owner/profile/Compact 校验、producer/清理排空和精确 checkpoint CAS 持久保存；被打断的目标不越过，首条尚未完成时仍失败重试。owner、授权屏障、注册表和操作变化继续失败，不作为可忽略的发布竞争处理。这样辅助发布不会反复抹去已完成的整页前缀，也不能由部分进度产生完成回执。

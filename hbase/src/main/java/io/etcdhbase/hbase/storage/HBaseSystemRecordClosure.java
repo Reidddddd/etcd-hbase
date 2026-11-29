@@ -76,6 +76,12 @@ public final class HBaseSystemRecordClosure implements io.etcdhbase.core.commit.
           if (failure == null) return new Page(domain, progress.examined, progress.retired,
               progress.lastIdentity, exhausted, progress.pending, progress.resume);
           var cause = CompletionFailures.unwrapCompletion(failure);
+          if (cause instanceof SystemRecordGcAuthority.PublicationInFlight && progress.examined > 0) {
+            // A publication cannot erase work already confirmed under this frozen permit.
+            // Stop before the interrupted target; this prefix is never an EOF receipt.
+            return new Page(domain, progress.examined, progress.retired,
+                progress.lastIdentity, false, progress.pending, progress.resume);
+          }
           if (cause instanceof ClosureReferenceProof.Paused paused) return new Page(domain, progress.examined,
               progress.retired, progress.lastIdentity, false, progress.pending, Optional.of(paused.proof()));
           throw new java.util.concurrent.CompletionException(cause);

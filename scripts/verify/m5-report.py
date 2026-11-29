@@ -532,6 +532,8 @@ J52_REQUIRED_TESTS = {
     },
     ('hbase', 'surefire', 'io.etcdhbase.hbase.storage.HBaseSystemRecordClosureTest'): {
         'auxiliaryPayloadUsesPreparationRevisionEvenWhenItsSequenceIsOld',
+        'aPublicationMidPagePreservesOnlyTheConfirmedPrefix',
+        'aPublicationBeforeTheFirstRecordCannotPublishAProgressPage',
         'orphanProofBeyondTheRowBudgetResumesAcrossWorkerRecreation',
         'retiredTargetAfterALostCheckpointCasDiscardsItsSavedProof',
         'auxiliaryDirectoryAndPageProtectTheirActualChildren',
@@ -556,6 +558,7 @@ J52_REQUIRED_TESTS = {
         'byteLimitedPageDoesNotEndCollectionBeforeTheContinuation',
     },
     ('hbase', 'failsafe', 'io.etcdhbase.hbase.storage.HBaseSystemRecordRetirementIT'): {
+        'selectedPublicationStopsRetirementBeforeAnyMutation',
         'retirementAcknowledgementRequiresStrongTombstoneReadbackBeforeSuccess',
         'lostWindowCloseAcknowledgementIsConfirmedByTheDurableClosedBinding',
         'successorRowFenceRejectsAnAlreadyDispatchedWindowClose',

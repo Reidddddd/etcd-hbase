@@ -315,7 +315,9 @@
         "metadataOnlyDecisionStaysOutsideThePreviousWindowAndCollectsAfterItsReferencesDrain",
         "malformedRecordAfterACompletedPrefixStillAbortsThePage",
         "resultPageChecksOnlyItsCanonicalDirectoryAndRejectsDifferentOrMalformedPreparations",
-        "auxiliaryPayloadUsesPreparationRevisionEvenWhenItsSequenceIsOld"
+        "auxiliaryPayloadUsesPreparationRevisionEvenWhenItsSequenceIsOld",
+        "aPublicationMidPagePreservesOnlyTheConfirmedPrefix",
+        "aPublicationBeforeTheFirstRecordCannotPublishAProgressPage"
       ]
     },
     {
@@ -339,7 +341,8 @@
         "durableRegistryDamageRejectsAnAlreadyIssuedPermit",
         "successorRowFenceRejectsAnAlreadyDispatchedWindowClose",
         "lostWindowCloseAcknowledgementIsConfirmedByTheDurableClosedBinding",
-        "retirementAcknowledgementRequiresStrongTombstoneReadbackBeforeSuccess"
+        "retirementAcknowledgementRequiresStrongTombstoneReadbackBeforeSuccess",
+        "selectedPublicationStopsRetirementBeforeAnyMutation"
       ]
     },
     {

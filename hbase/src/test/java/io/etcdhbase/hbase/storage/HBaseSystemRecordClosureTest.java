@@ -55,6 +55,63 @@ class HBaseSystemRecordClosureTest {
   private static final ByteKey DIGEST = ByteKey.copyOf(new byte[32]);
 
   @Test
+  void aPublicationMidPagePreservesOnlyTheConfirmedPrefix() {
+    try (var scope = RequestScope.withTimeout(Duration.ofMinutes(1))) {
+      var records = mock(SystemRecordStore.class);
+      var retirement = mock(HBaseSystemRecordStore.class);
+      var targets = java.util.stream.Stream.of(candidateEntry(), candidateEntry())
+          .sorted(java.util.Comparator.comparing(SystemRecordEntry::identity)).toList();
+      var first = targets.getFirst();
+      var second = targets.getLast();
+      stubEmptyScans(records, scope);
+      when(records.scanBucket(eq(SystemRecordType.CANDIDATE), eq(0), any(), anyInt(), anyLong(), eq(scope)))
+          .thenAnswer(call -> {
+            Optional<ByteKey> after = call.getArgument(2);
+            var entries = after.isEmpty() ? List.of(first, second) : List.of(second);
+            return CompletableFuture.completedFuture(new SystemRecordPage(entries,
+                Optional.of(second.identity()), true, 1024));
+          });
+      var interrupted = new java.util.concurrent.atomic.AtomicBoolean();
+      when(retirement.retire(any(), any(), any(), any(), any(), eq(scope))).thenAnswer(call ->
+          second.identity().equals(call.getArgument(1)) && interrupted.compareAndSet(false, true)
+              ? CompletableFuture.failedFuture(new SystemRecordGcAuthority.PublicationInFlight())
+              : CompletableFuture.completedFuture(new SystemRecordRetirement.Outcome(true, false, 0)));
+      var closure = closure(records, retirement, DIGEST, 1);
+      var prefix = closure.collect(SystemRecordClosure.Domain.CANDIDATE, 0, Optional.empty(), 16,
+          permit(scope), scope).join();
+      assertFalse(prefix.exhausted());
+      assertEquals(1, prefix.examined());
+      assertEquals(1, prefix.retired());
+      assertEquals(Optional.of(first.identity()), prefix.lastIdentity());
+      var resumed = closure.collect(SystemRecordClosure.Domain.CANDIDATE, 0, prefix.lastIdentity(), 16,
+          permit(scope), scope).join();
+      assertTrue(resumed.exhausted());
+      assertEquals(1, resumed.examined());
+      assertEquals(1, resumed.retired());
+      assertEquals(Optional.of(second.identity()), resumed.lastIdentity());
+    }
+  }
+
+  @Test
+  void aPublicationBeforeTheFirstRecordCannotPublishAProgressPage() {
+    try (var scope = RequestScope.withTimeout(Duration.ofMinutes(1))) {
+      var records = mock(SystemRecordStore.class);
+      var retirement = mock(HBaseSystemRecordStore.class);
+      var entry = candidateEntry();
+      stubEmptyScans(records, scope);
+      when(records.scanBucket(eq(SystemRecordType.CANDIDATE), eq(0), any(), anyInt(), anyLong(), eq(scope)))
+          .thenReturn(CompletableFuture.completedFuture(page(entry)));
+      when(retirement.retire(any(), any(), any(), any(), any(), eq(scope)))
+          .thenReturn(CompletableFuture.failedFuture(new SystemRecordGcAuthority.PublicationInFlight()));
+      var failure = org.junit.jupiter.api.Assertions.assertThrows(java.util.concurrent.CompletionException.class,
+          () -> closure(records, retirement, DIGEST, 1).collect(SystemRecordClosure.Domain.CANDIDATE,
+              0, Optional.empty(), 16, permit(scope), scope).join());
+      org.junit.jupiter.api.Assertions.assertInstanceOf(SystemRecordGcAuthority.PublicationInFlight.class,
+          failure.getCause());
+    }
+  }
+
+  @Test
   void auxiliaryPayloadUsesPreparationRevisionEvenWhenItsSequenceIsOld() {
     for (boolean rootPresent : new boolean[] {true, false}) {
       try (var scope = RequestScope.withTimeout(Duration.ofMinutes(1))) {
