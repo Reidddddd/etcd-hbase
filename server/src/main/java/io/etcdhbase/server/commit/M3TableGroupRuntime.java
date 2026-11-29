@@ -947,28 +947,37 @@ public final class M3TableGroupRuntime implements AutoCloseable {
     var cycle = new HistoryGcCycle(plan.source().tableGroupId(), owner::currentToken, stores.control(),
         coordinator, checkpoints, enumerator, collector, budgets,
         new BudgetManager.Reservation(64L << 10, collector.maximumPageReadBytes(), 1L << 20, 0, 0), metrics, buckets);
+    var registries = physicalRegistries(plan, stores, pending.eventPins);
+    int systemBuckets = plan.system().saltProfile().bucketCount();
+    var summary = registries.map(binding -> new PhysicalGcSummaryCycle(plan.source().tableGroupId(),
+        owner::currentToken, stores.control(), stores.records(), checkpoints,
+        new io.etcdhbase.core.commit.GcCheckpointStore(stores.records()), binding, buckets,
+        systemBuckets, budgets, Clock.systemUTC(), metrics));
+    var maintenance = new PhysicalGcMaintenanceCycle(cycle, summary);
     var completion = new PhysicalCompactionWaiter(plan.source().tableGroupId(), budgets,
         pending.timers(), pending.worker, Duration.ofMillis(limits.requestDeadlineMs()),
-        () -> physicalCompletionScan(plan, checkpoints, stores, pending.eventPins));
+        () -> physicalCompletionReader(stores, registries, buckets, systemBuckets));
     pending.installHistoryMaintenance(new GcCheckpointWorker(pending.worker, pending.timers(),
-        Duration.ofMillis(GC_TIMEOUT_MILLIS), cycle::run, metrics), completion);
+        Duration.ofMillis(GC_TIMEOUT_MILLIS), maintenance::run, metrics), completion);
     return Optional.of(completion);
   }
 
-  private static java.util.function.BiFunction<io.etcdhbase.core.commit.CompactionOperation,
-      RequestScope, CompletableFuture<PhysicalCompactionWaiter.Progress>> physicalCompletionScan(
-      M3TableGroupPlan plan, io.etcdhbase.core.commit.HistoryGcCheckpointStore history,
-      TableGroupStores stores, EventHistoryPinManager events) {
-    if (events == null) {
-      return (target, scope) -> CompletableFuture.failedFuture(
-          new BackendFailure(BackendFailure.Category.UNAVAILABLE));
-    }
-    var registries = new io.etcdhbase.core.commit.GcCheckpoint.RegistryBinding(
+  private static Optional<io.etcdhbase.core.commit.GcCheckpoint.RegistryBinding> physicalRegistries(
+      M3TableGroupPlan plan, TableGroupStores stores, EventHistoryPinManager events) {
+    if (events == null) return Optional.empty();
+    return Optional.of(new io.etcdhbase.core.commit.GcCheckpoint.RegistryBinding(
         plan.system().profileFingerprint(), stores.pins().registryIdentity(),
-        events.registryIdentity(), events.namespace().orElseThrow());
-    return new PhysicalGcCompletionScan(plan.source().tableGroupId(), history,
-        new io.etcdhbase.core.commit.GcCheckpointStore(stores.records()), registries,
-        plan.system().saltProfile().bucketCount())::readNext;
+        events.registryIdentity(), events.namespace().orElseThrow()));
+  }
+
+  private static java.util.function.BiFunction<io.etcdhbase.core.commit.CompactionOperation,
+      RequestScope, CompletableFuture<PhysicalCompactionWaiter.Progress>> physicalCompletionReader(
+      TableGroupStores stores, Optional<io.etcdhbase.core.commit.GcCheckpoint.RegistryBinding> registries,
+      int historyBuckets, int systemBuckets) {
+    if (registries.isEmpty()) {
+      return (target, scope) -> CompletableFuture.failedFuture(new BackendFailure(BackendFailure.Category.UNAVAILABLE));
+    }
+    return new PhysicalGcCompletionReader(stores.control(), registries.orElseThrow(), historyBuckets, systemBuckets)::readNext;
   }
 
   private static CompactGateway assembleCompactGateway(M3TableGroupPlan plan,

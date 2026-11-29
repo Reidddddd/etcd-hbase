@@ -93,11 +93,15 @@ GC 要求持久 descriptor 声明 `etcdhbase.m5.gc-fence-format=1`，并存在�
 
 系统记录页最多读取 64 条物理记录；引用证明沿用上述逐页预算，不因高更新量扩大预算。已完成前缀可在证明预算耗尽时单独确认，避免同一未完成大页阻止后续调度。每页另有扫描字节及总时长上限，并保留整轮粗粒度 I/O、scanner、清理和内存额度。取消后额度继续占用到实际 producer 排空，调度器还等待清理结果；排队任务在停止后不再启动回收。当前不是逐条 HBase RPC 的完整费用核算，也未交付 GC 导致的前台尾延迟和长期空间收敛验收。
 
-J52.2a 的运行时结果窗口保护与关闭、J52.2b 的系统记录分域完成回执已实现，仍待各自 PR 的当前版本 CI 和正式 review。
+J52.2a 的运行时结果窗口保护与关闭、J52.2b 的系统记录分域完成回执已分别通过 PR #71/#72 合并；当前组合版本的验证和汇总验收由 J52.2c 单列。
 
 ## 5. 完整物理等待与剩余能力
 
-`PhysicalGcCompletionScan` 为每个等待者保留独立游标，每次轮询最多读取一个完成回执。先核对 KV，再遍历全部系统域和 bucket；缺失或任一目标下界不足时继续等待。系统回执必须匹配实际 profile、KV 注册表身份、事件注册表身份及 namespace、bucket 拓扑，且完成代次为正。EOF、本轮较高的安全边界及默认零计数均不构成完成证明。更强 Compact 或 owner 接管保留的旧回执可以完成原目标，即使当前新 sweep 仍有 pending。
+`PhysicalGcSummaryCycle` 复用既有 history worker，先排空 history 页的实际 producer 和清理，再按页核验全部 KV 与系统记录回执。一次核验固定 operation/generation、当前 owner 和授权屏障，要求各行属于该 operation 和正完成代次、分别覆盖目标 revision/baseSequence，并核对 profile、两个注册表、namespace 和各自桶数。每次最多读取一个分片回执；页的 producer 和清理成功后，才将该观察计入本轮摘要。滚动 SHA-256 绑定源行编码及域/bucket，包含其计划、sweep 和已完成下界；不保留全量回执数组。owner、operation 或授权屏障变化时重新核验。这里的核验轮次由固定的操作与持有者界定，各 bucket 的私有 sweep 序号保留在对应行摘要中。
+
+全部回执齐备后，重读控制行并核对当前持有者及操作，由同一控制行的精确值 fencing CAS 发布单个不可变 `PhysicalCompactionSummary`。汇总绑定 operation/generation、当前 owner、授权屏障、目标及最小已完成双水位、全部域集合、两个注册表和 KV/系统表各自拓扑。HBase 写入边界拒绝清除或同代次改写汇总，也拒绝把新汇总与 owner 切换合并成未核验的替换。未知 ACK 通过强读控制行中的原汇总确认，不假装回滚。
+
+`PhysicalGcCompletionReader` 每次只强读控制行的已发布汇总；逐行观察、EOF、默认零值或尚未发布的核验结果均不能完成 RPC。汇总发布不改变 KV revision/sequence，也不改写正在选择中的 publication。已发布汇总在后继操作和 owner 接管期间保留；较新汇总覆盖旧等待须同时满足更高代次、双目标下界支配和相同 profile/注册表/域集合/拓扑，同代次还须为同一 operation。后台核验游标为有界内存状态，中途重启重新核验持久分片回执；已经发布的汇总可直接强读恢复。
 
 完整证明依赖已装配的事件注册表、回填和系统记录 GC。只启用 KV 的旧装配仍可登记逻辑 Compact 并运行 KV worker，但 `physical=true` 返回 `UNAVAILABLE`；已登记的逻辑工作保留，不以 KV 完成响应冒充完整证明。启用 Lease/事件运行时与 GC 格式的公开临时环境用于正向验证。该装配要求不等于已解除生产 Lease/身份能力门禁。
 
@@ -107,7 +111,7 @@ J52.2a 的运行时结果窗口保护与关闭、J52.2b 的系统记录分域完
 
 系统记录 GC 检查点值使用格式 4，编码 fence/扫描游标、未完成的引用证明游标、phase、profile 与两个注册表绑定、本轮累计 pending 及独立完成回执；格式 1、2、3 会被严格拒绝，不自动回退或丢弃旧进度。身份仍为 `GCC/1`；部署前须停止并排空旧维护 writer，已有格式 1、2、3 检查点不能由新 writer 直接恢复。新旧维护格式的受控升级仍待 J55。KV 历史检查点使用独立的 `RECOVERY_CHECKPOINT` 身份 `HGC/1` 和值 `HGV/1`，不复用系统记录扫描游标；编码绑定 profile、16 字节 pin 注册表身份、owner epoch、操作代次、bucket 拓扑和完成回执。
 
-system descriptor 需显式包含 `COMPACTION` 类别和 `etcdhbase.m5.compaction-format=1`。没有该能力的 store 拒绝读写 Compact 记录或安装控制身份。系统记录 GC 还要求第 4 节的独立维护 family 和持久 fence 能力；不将原 Compact 标记解释为可直接写入新的维护布局。已有控制格式增加 optional `compact_operation_id`；旧版严格解码器会拒绝该字段，不能把启用后的 writer 回退称为兼容。J55 仍需接入受控升级与启动能力校验。
+system descriptor 需显式包含 `COMPACTION` 类别和 `etcdhbase.m5.compaction-format=1`。没有该能力的 store 拒绝读写 Compact 记录或安装控制身份。系统记录 GC 还要求第 4 节的独立维护 family 和持久 fence 能力；不将原 Compact 标记解释为可直接写入新的维护布局。已有控制格式增加 optional `compact_operation_id` 和 `physical_compaction_summary`。后者为格式 1、固定 204 字节的有界二进制汇总；缺失表示尚无汇总，错误长度、版本或不完整域集合会被拒绝。旧版严格解码器会拒绝未知字段，不能混启旧控制 writer，也不能把启用后的 writer 回退称为兼容。J55 仍需接入受控升级与启动能力校验。
 
 公开存储门禁：
 
@@ -128,3 +132,5 @@ J52 结果查询回归额外登记 `M3RuntimeIT.longDeadlinePutAndTxnResolveThei
 J52.2b 的新增回归登记到同一 selector 与 required-method 校验：覆盖分域下界的保留、证明游标的编解码/接管、超出单页行数的续扫、退休成功但 checkpoint 未落盘、producer/清理失败，以及真实 HBase 中辅助引用逐层解除和 Lease sequence 基线保留。新增测试尚待当前 head 的 GitHub CI 执行；未在本地运行。
 
 正在选择中的发布仍禁止新的退休 mutation。若它在 collection 页处理途中出现，已完整确认的前缀可返回非 EOF 页面，由原有 owner/profile/Compact 校验、producer/清理排空和精确 checkpoint CAS 持久保存；被打断的目标不越过。若当前目标已实际扫描引用源记录，发布竞争也保存该目标的证明阶段和源游标；即使尚无完整目标，也能通过原有非 EOF 证明页继续。所有阶段已结束时保守重做最后一个源域，不增加终态格式。没有已确认记录或实际源扫描进度时仍失败重试。owner、授权屏障、注册表和操作变化继续失败，不作为可忽略的发布竞争处理。这样辅助发布不会反复抹去已完成的整页前缀，也不能由部分进度产生完成回执。
+
+operation 汇总回归覆盖每个域/bucket 的缺失及双界不足、混合代次/操作、两种独立桶拓扑、owner/授权/操作在最后页排空期间变化、取消、清理失败及未知控制 CAS。真实 RPC 成功前额外核对控制汇总；逻辑请求的后台恢复也等待该汇总。新增验证仍待当前 head 的 GitHub CI，不将本地静态检查概括为测试通过。

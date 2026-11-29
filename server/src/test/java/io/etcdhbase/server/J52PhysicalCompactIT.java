@@ -19,6 +19,7 @@ import io.etcdhbase.core.commit.HistoryGcCheckpointStore;
 import io.etcdhbase.core.commit.CompactionOperation;
 import io.etcdhbase.core.commit.EventHistoryPinManager;
 import io.etcdhbase.core.commit.GcCheckpointStore;
+import io.etcdhbase.core.commit.GcCheckpoint;
 import io.etcdhbase.core.commit.SystemRecordClosure;
 import io.etcdhbase.core.commit.SystemRecordType;
 import io.etcdhbase.core.commit.ManifestCatalog;
@@ -624,7 +625,21 @@ class J52PhysicalCompactIT {
             }
           }
         }
+        var registries = physicalRegistries(scope);
+        while (control.read(scope).join().orElseThrow().state().physicalCompactionSummary()
+            .filter(summary -> summary.covers(target, registries,
+                plan.primary().codec().saltProfile().bucketCount(), plan.system().saltProfile().bucketCount())).isEmpty()) {
+          assertFalse(scope.isDeadlineExceeded(), "checked physical operation summary did not complete");
+          Thread.sleep(20);
+        }
       }
+    }
+
+    private GcCheckpoint.RegistryBinding physicalRegistries(RequestScope scope) {
+      var pins = SnapshotPinManager.openSealed(records, PINS, java.time.Clock.systemUTC(), scope).join();
+      var events = EventHistoryPinManager.openSelected(records, control, PINS, java.time.Clock.systemUTC(), scope).join();
+      return new GcCheckpoint.RegistryBinding(plan.system().profileFingerprint(), pins.registryIdentity(),
+          events.registryIdentity(), events.namespace().orElseThrow());
     }
 
     private void recordCompletionProgress(Throwable failure) {
@@ -633,6 +648,10 @@ class J52PhysicalCompactIT {
         System.err.printf("j52-control epoch=%d published=%d finalized=%d compact=%d publication=%s%n",
             state.ownerEpoch(), state.publishedSequence(), state.finalizedSequence(),
             state.compactRevision(), state.publication().isPresent());
+        System.err.printf("j52-summary progress=%s%n", state.physicalCompactionSummary()
+            .map(summary -> "generation=" + summary.generation() + ":revision=" + summary.targetRevision()
+                + ":sequence=" + summary.targetSequence() + ":historyBuckets=" + summary.historyBuckets()
+                + ":systemBuckets=" + summary.systemBuckets()).orElse("missing"));
         J52GcDiagnostics.print(records, plan, scope);
       } catch (Exception diagnosticFailure) {
         failure.addSuppressed(diagnosticFailure);
@@ -649,6 +668,11 @@ class J52PhysicalCompactIT {
                 .completion().covers(target.revision(), target.baseSequence()), domain + " receipt must precede RPC success");
           }
         }
+        var registries = physicalRegistries(scope);
+        assertTrue(control.read(scope).join().orElseThrow().state().physicalCompactionSummary()
+            .filter(summary -> summary.covers(target, registries,
+                plan.primary().codec().saltProfile().bucketCount(), plan.system().saltProfile().bucketCount())).isPresent(),
+            "checked operation summary must precede RPC success");
       }
     }
 
