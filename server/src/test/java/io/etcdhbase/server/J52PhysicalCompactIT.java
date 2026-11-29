@@ -154,8 +154,13 @@ class J52PhysicalCompactIT {
           Rpc.RangeRequest.newBuilder().setKey(other).build()).getKvs(0).getValue());
       System.out.printf("j52-zero-rpc layout=%s physical=%s durable=true businessScans=0%n",
           plan.primary().layout(), physical);
-      fixture.client().compact(Rpc.CompactionRequest.newBuilder()
-          .setRevision(revision).setPhysical(true).build());
+      try {
+        fixture.client().compact(Rpc.CompactionRequest.newBuilder()
+            .setRevision(revision).setPhysical(true).build());
+      } catch (StatusRuntimeException failure) {
+        fixture.recordCompletionProgress(failure);
+        throw failure;
+      }
       assertTrue(businessScans.get() > 0, "the observer must see scans for a positive target");
     }
   }
@@ -199,8 +204,7 @@ class J52PhysicalCompactIT {
       Fixture fixture, int seconds) throws Exception {
     try { return waiting.get(seconds, TimeUnit.SECONDS); }
     catch (java.util.concurrent.ExecutionException | java.util.concurrent.TimeoutException failure) {
-      try { fixture.printCompletionProgress(); }
-      catch (Exception diagnostic) { failure.addSuppressed(diagnostic); }
+      fixture.recordCompletionProgress(failure);
       throw failure;
     }
   }
@@ -593,8 +597,13 @@ class J52PhysicalCompactIT {
     }
 
     private void awaitFullCompletion(long revision) throws Exception {
-      awaitCompletion(revision, revision - 1, false);
-      awaitSystemCompletion();
+      try {
+        awaitCompletion(revision, revision - 1, false);
+        awaitSystemCompletion();
+      } catch (Exception | AssertionError failure) {
+        recordCompletionProgress(failure);
+        throw failure;
+      }
     }
 
     private CompactionOperation selectedCompact(RequestScope scope) throws Exception {
@@ -618,18 +627,15 @@ class J52PhysicalCompactIT {
       }
     }
 
-    private void printCompletionProgress() throws Exception {
+    private void recordCompletionProgress(Throwable failure) {
       try (var scope = RequestScope.withTimeout(Duration.ofSeconds(30))) {
-        var system = new GcCheckpointStore(records);
-        for (var domain : SystemRecordClosure.Domain.values()) {
-          for (int bucket = 0; bucket < plan.system().saltProfile().bucketCount(); bucket++) {
-            var checkpoint = system.read(plan.source().tableGroupId(), domain, bucket, scope).join();
-            System.err.printf("j52-completion domain=%s bucket=%d progress=%s%n", domain, bucket,
-                checkpoint.map(value -> value.phase() + ":pages=" + value.completedPages()
-                    + ":pending=" + value.pendingRecords() + ":complete=" + value.completion())
-                    .orElse("missing"));
-          }
-        }
+        var state = control.read(scope).join().orElseThrow().state();
+        System.err.printf("j52-control epoch=%d published=%d finalized=%d compact=%d publication=%s%n",
+            state.ownerEpoch(), state.publishedSequence(), state.finalizedSequence(),
+            state.compactRevision(), state.publication().isPresent());
+        J52GcDiagnostics.print(records, plan, scope);
+      } catch (Exception diagnosticFailure) {
+        failure.addSuppressed(diagnosticFailure);
       }
     }
 
