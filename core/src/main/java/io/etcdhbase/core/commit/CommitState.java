@@ -225,9 +225,9 @@ public final class CommitState {
   /** Selects one durable maintenance operation without creating a KV revision or sequence. */
   public CommitState selectCompaction(long revision, InvocationId operationId) {
     Objects.requireNonNull(operationId, "operationId");
-    CommitState advanced = advanceCompactRevision(revision);
+    requireCompactRevision(revision);
     return new CommitState(formatVersion, profileFingerprint, ownerInstance, ownerEpoch,
-        ownerLeaseDeadlineEpochMillis, advanced.stateVersion(), publishedSequence, publishedRevision,
+        ownerLeaseDeadlineEpochMillis, nextStateVersion(), publishedSequence, publishedRevision,
         finalizedSequence, finalizedRevision, publication, revision, eventRegistryNamespace,
         pendingEventRegistryNamespace, eventRegistryAttempts, authorizationBarrierEnabled,
         authorizationBarrierGeneration, Optional.of(operationId), physicalCompactionSummary);
@@ -477,13 +477,16 @@ public final class CommitState {
   }
 
   public CommitState advanceCompactRevision(long newCompactRevision) {
-    if (publication.isPresent() || newCompactRevision < compactRevision
-        || newCompactRevision > finalizedRevision) {
-      throw new IllegalStateException("compact revision is outside the finalized safe range");
-    }
+    requireCompactRevision(newCompactRevision);
     return copy(ownerInstance, ownerEpoch, ownerLeaseDeadlineEpochMillis, nextStateVersion(),
         publishedSequence, publishedRevision, finalizedSequence, finalizedRevision,
         publication, newCompactRevision);
+  }
+
+  private void requireCompactRevision(long revision) {
+    if (publication.isPresent() || revision < compactRevision || revision > finalizedRevision) {
+      throw new IllegalStateException("compact revision is outside the finalized safe range");
+    }
   }
 
   private void requireOwner(String expectedOwner, long expectedEpoch) {
