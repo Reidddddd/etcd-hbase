@@ -2,15 +2,21 @@ name: "CI · Java 21 与 Maven 公共依赖准备"
 
 on:
   workflow_call:
+    inputs:
+      validate_j52:
+        description: Run isolated J52 validation after dependency preparation.
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
 
 jobs:
   prepare:
-    name: 准备 Java 21 与 Maven 公共依赖缓存
+    name: ${{ inputs.validate_j52 && 'J52 独立验证（含依赖准备）' || '准备 Java 21 与 Maven 公共依赖缓存' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: ${{ inputs.validate_j52 && 90 || 30 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -52,3 +58,16 @@ jobs:
         env:
           ETCD_HBASE_JDK21_HOME: ${{ env.JAVA_HOME }}
         run: python3 scripts/dev/prepare-maven-dependencies.py
+      - name: 验证 J52
+        if: inputs.validate_j52
+        env:
+          ETCD_HBASE_JDK21_HOME: ${{ env.JAVA_HOME }}
+        run: scripts/verify/m5.sh --scope public --task J52 --artifact-root ".artifacts/m5/j52-${{ github.run_id }}-${{ github.run_attempt }}"
+      - name: 保存 J52 当前运行报告
+        if: ${{ always() && inputs.validate_j52 }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: m5-j52-${{ github.run_id }}-${{ github.run_attempt }}
+          path: .artifacts/m5/j52-${{ github.run_id }}-${{ github.run_attempt }}/
+          if-no-files-found: error
+          retention-days: 14
