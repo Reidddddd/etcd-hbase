@@ -8,6 +8,8 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -59,8 +61,8 @@ class PhysicalGcSummaryCycleTest {
   @Test
   void kvCompletionAloneCannotCompleteAnySystemDomain() {
     var fixture = new Fixture();
-    when(fixture.system.read(anyString(), any(), anyInt(), any()))
-        .thenReturn(CompletableFuture.completedFuture(Optional.empty()));
+    doReturn(CompletableFuture.completedFuture(Optional.empty()))
+        .when(fixture.system).read(anyString(), any(), anyInt(), any());
     fixture.run(TOTAL + 2);
     assertTrue(fixture.state.get().physicalCompactionSummary().isEmpty());
     verify(fixture.control, never()).compareAndSet(any(), any(), any());
@@ -219,8 +221,8 @@ class PhysicalGcSummaryCycleTest {
       verify(fixture.control, never()).compareAndSet(any(), any(), any());
     }
     var lostCas = new Fixture();
-    when(lostCas.control.compareAndSet(any(), any(), any()))
-        .thenReturn(CompletableFuture.completedFuture(false));
+    doReturn(CompletableFuture.completedFuture(false))
+        .when(lostCas.control).compareAndSet(any(), any(), any());
     lostCas.run(TOTAL + 1);
     assertTrue(lostCas.state.get().physicalCompactionSummary().isEmpty());
   }
@@ -246,10 +248,10 @@ class PhysicalGcSummaryCycleTest {
   @Test
   void aLostSummaryAcknowledgementIsRecoveredFromTheDurableControlValue() {
     var fixture = new Fixture();
-    when(fixture.control.compareAndSet(any(), any(), any())).thenAnswer(call -> {
+    doAnswer(call -> {
       fixture.state.compareAndSet(((ControlSnapshot) call.getArgument(0)).state(), call.getArgument(1));
       return CompletableFuture.failedFuture(new BackendFailure(BackendFailure.Category.TIMEOUT));
-    });
+    }).when(fixture.control).compareAndSet(any(), any(), any());
     assertThrows(CompletionException.class, () -> fixture.run(TOTAL + 1));
     try (var scope = scope()) {
       var reader = new PhysicalGcCompletionReader(fixture.control, REGISTRIES, BUCKETS, BUCKETS);
@@ -264,10 +266,10 @@ class PhysicalGcSummaryCycleTest {
     var fixture = new Fixture();
     var cas = new CompletableFuture<Boolean>();
     var proposed = new AtomicReference<CommitState>();
-    when(fixture.control.compareAndSet(any(), any(), any())).thenAnswer(call -> {
+    doAnswer(call -> {
       proposed.set(call.getArgument(1));
       return cas;
-    });
+    }).when(fixture.control).compareAndSet(any(), any(), any());
     fixture.run(TOTAL);
     try (var scope = scope()) {
       var pending = fixture.cycle.run(scope);
