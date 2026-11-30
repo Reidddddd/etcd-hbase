@@ -17,15 +17,28 @@ import io.etcdhbase.core.bytes.ByteKey;
 import io.etcdhbase.core.bytes.KeyRange;
 import io.etcdhbase.core.commit.HistoryGcCheckpointStore;
 import io.etcdhbase.core.commit.CompactionOperation;
+import io.etcdhbase.core.commit.CommitOutcomeResolver;
 import io.etcdhbase.core.commit.EventHistoryPinManager;
 import io.etcdhbase.core.commit.GcCheckpointStore;
 import io.etcdhbase.core.commit.GcCheckpoint;
+import io.etcdhbase.core.commit.InvocationBinding;
+import io.etcdhbase.core.commit.InvocationId;
+import io.etcdhbase.core.commit.InvocationResultResolver;
+import io.etcdhbase.core.commit.InvocationService;
+import io.etcdhbase.core.commit.ResultDirectory;
 import io.etcdhbase.core.commit.SystemRecordClosure;
 import io.etcdhbase.core.commit.SystemRecordType;
 import io.etcdhbase.core.commit.ManifestCatalog;
 import io.etcdhbase.core.commit.ReadViewService;
+import io.etcdhbase.core.commit.ResultCatalog;
+import io.etcdhbase.core.commit.ResultIdentity;
+import io.etcdhbase.core.commit.ResultPage;
+import io.etcdhbase.core.commit.ResultPreparation;
+import io.etcdhbase.core.commit.ResultRepository;
 import io.etcdhbase.core.commit.SnapshotPinConfiguration;
 import io.etcdhbase.core.commit.SnapshotPinManager;
+import io.etcdhbase.core.commit.TransactionId;
+import io.etcdhbase.core.error.BackendFailure;
 import io.etcdhbase.core.request.RequestScope;
 import io.etcdhbase.core.scan.BudgetManager;
 import io.etcdhbase.core.scan.ScanScheduler;
@@ -35,8 +48,11 @@ import io.etcdhbase.hbase.identity.HBaseAuthenticators;
 import io.etcdhbase.hbase.identity.HBaseBackendIdentityProvider;
 import io.etcdhbase.hbase.identity.KerberosUserContext;
 import io.etcdhbase.hbase.probe.TemporaryHBaseClusterProcess;
+import io.etcdhbase.hbase.storage.HBaseCommitDecisionRepository;
 import io.etcdhbase.hbase.storage.HBaseCommitControlStore;
+import io.etcdhbase.hbase.storage.HBaseInvocationRepository;
 import io.etcdhbase.hbase.storage.HBaseManifestRepository;
+import io.etcdhbase.hbase.storage.HBaseResultRepository;
 import io.etcdhbase.hbase.storage.HBaseSystemRecordStore;
 import io.etcdhbase.hbase.storage.StorageTableBinding;
 import io.etcdhbase.server.commit.M3TableGroupRuntime;
@@ -56,6 +72,7 @@ import org.junit.jupiter.api.io.TempDir;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.concurrent.TimeUnit;
 import org.apache.hadoop.hbase.client.AsyncConnection;
@@ -107,19 +124,90 @@ class J52PhysicalCompactIT {
               ByteKey.copyOf(new byte[32]), java.util.Optional.empty(), java.util.Optional.empty()), scope).join();
           try {
             long target = fixture.put(KEY, "new");
-            var waiting = KVGrpc.newFutureStub(fixture.channel).withDeadlineAfter(90, TimeUnit.SECONDS)
+            var olderWaiting = KVGrpc.newFutureStub(fixture.channel).withDeadlineAfter(90, TimeUnit.SECONDS)
                 .compact(Rpc.CompactionRequest.newBuilder().setRevision(target).setPhysical(true).build());
             fixture.awaitCompletion(target, 0, false);
-            assertFalse(waiting.isDone(), "KV receipts cannot bypass an active event protection");
+            assertFalse(olderWaiting.isDone(), "KV receipts cannot bypass an active event protection");
+            var olderOperation = fixture.selectedOperation();
+
+            long newerTarget = fixture.put(KEY, "newer");
+            var newerWaiting = KVGrpc.newFutureStub(fixture.channel).withDeadlineAfter(90, TimeUnit.SECONDS)
+                .compact(Rpc.CompactionRequest.newBuilder().setRevision(newerTarget).setPhysical(true).build());
+            fixture.awaitCompletion(newerTarget, 0, false);
+            var newerOperation = fixture.selectedOperation();
+            assertNotEquals(olderOperation, newerOperation,
+                "a newer Compact receives its own durable operation identity");
+            assertEquals(newerTarget, fixture.selectedCompact(scope).revision());
+            assertFalse(olderWaiting.isDone(), "an older RPC must not report success before system receipts drain");
+            assertFalse(newerWaiting.isDone(), "a newer RPC remains protected until the event pin is released");
+            assertTrue(olderWaiting.cancel(true), "cancellation detaches only the older RPC waiter");
+
             pin.close();
             pin.releaseCompletion().toCompletableFuture().get(30, TimeUnit.SECONDS);
-            assertEquals(target, awaitRpc(waiting, fixture, 90).getHeader().getRevision());
+            assertEquals(newerTarget, awaitRpc(newerWaiting, fixture, 90).getHeader().getRevision());
             fixture.assertSystemCompletion();
-            System.out.printf("j52-event-pin layout=%s kvCompleteBeforeRelease=true allSystemReceipts=true%n",
-                fixture.plan.primary().layout());
+            assertEquals(newerOperation, fixture.selectedOperation(),
+                "late work for the cancelled older request cannot replace the newer control identity");
+            assertEquals(newerTarget, fixture.control.read(scope).join().orElseThrow().state().compactRevision());
+            System.out.printf("j52-event-pin layout=%s kvCompleteBeforeRelease=true newerOperationPreserved=true "
+                + "allSystemReceipts=true%n", fixture.plan.primary().layout());
           } finally {
             pin.close();
             pin.releaseCompletion().toCompletableFuture().get(30, TimeUnit.SECONDS);
+          }
+        }
+      }
+    }
+  }
+
+  @Test
+  void resultQueryPinKeepsPhysicalRpcWaitingUntilItsPageAndAllSystemReceiptsDrainInBothLayouts()
+      throws Exception {
+    try (var cluster = TemporaryHBaseClusterProcess.startSecure()) {
+      for (String layout : List.of("history-table.json", "native-cell-versions.json")) {
+        try (var fixture = Fixture.open(cluster, layout)) {
+          long target = fixture.put(KEY, "query-protected");
+          try (var queryScope = RequestScope.withTimeout(Duration.ofMinutes(4));
+              var query = new QueryFixture(fixture, queryScope)) {
+            query.reading.get(30, TimeUnit.SECONDS);
+            var queryTransaction = query.binding.transactionId();
+            try (var scope = RequestScope.withTimeout(Duration.ofSeconds(30))) {
+              var boundary = fixture.pins.readBoundary(scope).get(30, TimeUnit.SECONDS);
+              assertTrue(boundary.protections().stream().anyMatch(protection ->
+                  protection.transactionId().filter(queryTransaction::equals).isPresent()),
+                  "the result query must hold its exact durable transaction protection");
+            }
+
+            var waiting = KVGrpc.newFutureStub(fixture.channel).withDeadlineAfter(360, TimeUnit.SECONDS)
+                .compact(Rpc.CompactionRequest.newBuilder().setRevision(target).setPhysical(true).build());
+            fixture.awaitCompletion(target, target - 1, false);
+            assertFalse(waiting.isDone(),
+                "KV history completion cannot bypass an active result-page protection");
+            try (var scope = RequestScope.withTimeout(Duration.ofSeconds(30))) {
+              var results = new HBaseResultRepository(fixture.records);
+              var identity = ResultIdentity.from(query.binding);
+              var directory = results.readDirectory(identity, scope).get(30, TimeUnit.SECONDS).orElseThrow();
+              assertEquals(1, directory.pages().size());
+              assertTrue(results.readPage(identity, 0, scope).get(30, TimeUnit.SECONDS).isPresent(),
+                  "the protected durable page remains strongly readable during physical collection");
+            }
+
+            query.gate.complete(null);
+            try (var resolved = query.result.get(30, TimeUnit.SECONDS)) {
+              assertEquals(target, resolved.revision());
+              assertEquals(3, resolved.payload().buffer().remaining());
+            }
+            try (var scope = RequestScope.withTimeout(Duration.ofSeconds(30))) {
+              var boundary = fixture.pins.readBoundary(scope).get(30, TimeUnit.SECONDS);
+              assertFalse(boundary.protections().stream().anyMatch(protection ->
+                  protection.transactionId().filter(queryTransaction::equals).isPresent()),
+                  "materializing and closing the query releases its persistent protection");
+            }
+
+            assertEquals(target, awaitRpc(waiting, fixture, 360).getHeader().getRevision());
+            fixture.assertSystemCompletion();
+            System.out.printf("j52-result-query layout=%s kvReceiptsBeforeRelease=true durablePageRetained=true "
+                + "allSystemReceiptsAfterRelease=true%n", fixture.plan.primary().layout());
           }
         }
       }
@@ -504,6 +592,7 @@ class J52PhysicalCompactIT {
     private HistoryGcCheckpointStore checkpoints;
     private HBaseSystemRecordStore records;
     private ReadViewService views;
+    private SnapshotPinManager pins;
     private HBaseCommitControlStore control;
     private M3TableGroupRuntime runtime;
     private OwnerForwardingRuntime forwarding;
@@ -633,7 +722,7 @@ class J52PhysicalCompactIT {
       try (var scope = RequestScope.withTimeout(Duration.ofSeconds(30))) {
         records = HBaseSystemRecordStore.open(provider, identity, plan.system(), scope).get(30, TimeUnit.SECONDS);
         control = HBaseCommitControlStore.open(provider, identity, plan.system(), scope).get(30, TimeUnit.SECONDS);
-        var pins = SnapshotPinManager.open(records, PINS, scope).get(30, TimeUnit.SECONDS);
+        pins = SnapshotPinManager.open(records, PINS, scope).get(30, TimeUnit.SECONDS);
         checkpoints = new HistoryGcCheckpointStore(records, plan.source().tableGroupId(),
             plan.system().profileFingerprint(), pins.registryIdentity(), plan.primary().codec().saltProfile().bucketCount(),
             plan.primary().codec()::bucket);
@@ -885,6 +974,90 @@ class J52PhysicalCompactIT {
         catch (Exception problem) { if (failure == null) failure = problem; else failure.addSuppressed(problem); }
       }
       if (failure != null) throw failure;
+    }
+  }
+
+  private static final class QueryFixture implements AutoCloseable {
+    private final RequestScope scope;
+    private final java.util.concurrent.CompletableFuture<Void> gate = new java.util.concurrent.CompletableFuture<>();
+    private final java.util.concurrent.CompletableFuture<Void> reading = new java.util.concurrent.CompletableFuture<>();
+    private final InvocationBinding binding;
+    private final InvocationResultResolver resolver;
+    private final BudgetManager.Account account;
+    private final java.util.concurrent.CompletableFuture<InvocationResultResolver.ResolvedNoChanges> result;
+
+    private QueryFixture(Fixture fixture, RequestScope scope) throws BackendFailure {
+      this.scope = scope;
+      try {
+        var store = fixture.records;
+        var invocations = new InvocationService(new HBaseInvocationRepository(store));
+        var state = fixture.control.read(scope).join().orElseThrow().state();
+        var proposed = InvocationBinding.begin(InvocationId.create(), ByteKey.copyOf(new byte[32]),
+            ByteKey.copyOf(new byte[32]), TransactionId.create(), state.ownerEpoch(),
+            state.publishedSequence(), state.publishedRevision());
+        binding = invocations.bindOrJoin(proposed, scope).join();
+
+        var identity = ResultIdentity.from(binding);
+        var page = new ResultPage(identity, 0, new byte[] {1, 2, 3});
+        var repository = new HBaseResultRepository(store);
+        var reference = new ResultPreparation(repository).prepare(identity, List.of(page), scope).join();
+        invocations.completeWithoutChanges(binding, reference, new ResultCatalog(repository),
+            () -> java.util.concurrent.CompletableFuture.completedFuture(null), scope).join();
+
+        resolver = new InvocationResultResolver(new HBaseInvocationRepository(store),
+            new CommitOutcomeResolver(fixture.control, new HBaseCommitDecisionRepository(store)),
+            new ManifestCatalog(new HBaseManifestRepository(store)),
+            new ResultCatalog(delayedPages(repository, gate, reading)), fixture.pins);
+        var limits = new BudgetManager.Limits(2, 0, 2, 1, 1, 0, 2_000_000);
+        var budgets = new BudgetManager(limits, Map.of("j52-result-query", limits), limits);
+        account = budgets.admit("j52-result-query", scope,
+            new BudgetManager.Reservation(0, 1, 1_000_000, 100));
+        result = resolver.resolveNoChanges(binding.invocationId(), binding.requestDigest(),
+            binding.authorizationScopeDigest(), scope, account);
+      } catch (BackendFailure | RuntimeException | Error failure) {
+        gate.complete(null);
+        throw failure;
+      }
+    }
+
+    private static ResultRepository delayedPages(ResultRepository delegate,
+        java.util.concurrent.CompletableFuture<Void> pageGate,
+        java.util.concurrent.CompletableFuture<Void> pageReading) {
+      return new ResultRepository() {
+        @Override
+        public java.util.concurrent.CompletableFuture<Optional<ResultDirectory>> readDirectory(
+            ResultIdentity identity, RequestScope scope) {
+          return delegate.readDirectory(identity, scope).thenApply(directory -> {
+            pageReading.complete(null);
+            return directory;
+          });
+        }
+
+        @Override
+        public java.util.concurrent.CompletableFuture<Optional<ResultPage>> readPage(
+            ResultIdentity identity, int index, RequestScope scope) {
+          return pageGate.thenCompose(ignored -> delegate.readPage(identity, index, scope));
+        }
+
+        @Override
+        public java.util.concurrent.CompletableFuture<io.etcdhbase.core.commit.SystemRecordStore.CreateResult>
+            createPage(ResultPage page, RequestScope scope) {
+          return delegate.createPage(page, scope);
+        }
+
+        @Override
+        public java.util.concurrent.CompletableFuture<io.etcdhbase.core.commit.SystemRecordStore.CreateResult>
+            createDirectory(ResultDirectory directory, RequestScope scope) {
+          return delegate.createDirectory(directory, scope);
+        }
+      };
+    }
+
+    @Override
+    public void close() throws Exception {
+      scope.close();
+      gate.complete(null);
+      scope.cleanupOutcomeCompletion().toCompletableFuture().get(20, TimeUnit.SECONDS);
     }
   }
 }

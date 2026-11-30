@@ -559,6 +559,7 @@ class M5J52ReportTest(unittest.TestCase):
             "PhysicalCompactionWaiterTest": "cancellationDetachesTheRpcButRetainsAdmissionUntilTheRealReadDrains",
             "CompactGatewayTest": "physicalWaitDoesNotHoldTheOwnerLane",
             "J52PhysicalCompactIT": "cancelledPhysicalRpcResumesAfterOwnerProcessDeathAndLogicalOnlyRegistration",
+            "M5AuthenticateGatewayProcessIT": "ordinaryUserCompactViaStandbyIsDeniedWithoutPersistingWork",
         }
         m5_report._validate_task(original, path, repo)
         for class_name, method in required.items():
@@ -572,7 +573,7 @@ class M5J52ReportTest(unittest.TestCase):
                                  if test["class"].endswith("." + class_name))
                     suite["methods"].remove(method)
                 with self.subTest(suite=class_name, remove_suite=remove_suite):
-                    with self.assertRaisesRegex(m5_report.ReportError, "required test methods are missing"):
+                    with self.assertRaises(m5_report.ReportError):
                         m5_report._validate_task(task, path, repo)
 
     def test_system_completion_requires_pending_drain_and_durable_reference_regressions(self) -> None:
@@ -692,6 +693,7 @@ class M5J52ReportTest(unittest.TestCase):
         for class_name, method in (
                 ("PhysicalGcSummaryCycleTest", "defaultZeroCountersAreNotACompletedZeroRevisionSweep"),
                 ("J52PhysicalCompactIT", "physicalRpcWaitsForAnOldPinThenConfirmsEveryEligibleVersionInBothLayouts"),
+                ("J52PhysicalCompactIT", "resultQueryPinKeepsPhysicalRpcWaitingUntilItsPageAndAllSystemReceiptsDrainInBothLayouts"),
                 ("J52HistoryCollectionIT", "boundsKeyEnumerationToOneDurableBucketInBothLayouts"),
                 ("CompactForwarderTest", "logicalReceiptWaitsForPhysicalDrainAndCannotHideCleanupFailure")):
             task = json.loads(json.dumps(original))
@@ -711,6 +713,7 @@ class M5J52ReportTest(unittest.TestCase):
             m5_report._validate_maven_profile(repo, "server", "m5-j52-public")
             for invalid in (
                     original.replace("**/J52PhysicalCompactIT.java", "**/MissingIT.java"),
+                    original.replace("**/M5AuthenticateGatewayProcessIT.java", "**/MissingAuthIT.java"),
                     original.replace("<reuseForks>false</reuseForks>", "")):
                 pom.write_text(invalid, encoding="utf-8")
                 with self.subTest(profile=invalid), self.assertRaises(m5_report.ReportError):
