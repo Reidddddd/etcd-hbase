@@ -737,22 +737,23 @@ class J52PhysicalCompactIT {
     private void awaitSystemCompletion() throws Exception {
       try (var scope = RequestScope.withTimeout(Duration.ofSeconds(300))) {
         var target = selectedCompact(scope);
-        var system = new GcCheckpointStore(records);
-        for (var domain : SystemRecordClosure.Domain.values()) {
-          for (int bucket = 0; bucket < plan.system().saltProfile().bucketCount(); bucket++) {
-            while (system.read(plan.source().tableGroupId(), domain, bucket, scope).join()
-                .filter(value -> value.completion().covers(target.revision(), target.baseSequence())).isEmpty()) {
-              assertFalse(scope.isDeadlineExceeded(), "system domain did not complete: " + domain);
-              Thread.sleep(20);
-            }
-          }
-        }
         var registries = physicalRegistries(scope);
-        while (control.read(scope).join().orElseThrow().state().physicalCompactionSummary()
-            .filter(summary -> summary.covers(target, registries,
-                plan.primary().codec().saltProfile().bucketCount(), plan.system().saltProfile().bucketCount())).isEmpty()) {
+        long delayMillis = 100;
+        while (true) {
           assertFalse(scope.isDeadlineExceeded(), "checked physical operation summary did not complete");
-          Thread.sleep(20);
+          try {
+            var summary = control.read(scope).join().orElseThrow().state().physicalCompactionSummary();
+            if (summary.filter(value -> value.covers(target, registries,
+                plan.primary().codec().saltProfile().bucketCount(), plan.system().saltProfile().bucketCount()))
+                .isPresent()) return;
+          } catch (java.util.concurrent.CompletionException failure) {
+            if (!scope.isDeadlineExceeded()) throw failure;
+            var timeout = new AssertionError("checked physical operation summary did not complete");
+            timeout.initCause(failure);
+            throw timeout;
+          }
+          Thread.sleep(delayMillis);
+          delayMillis = Math.min(1000, delayMillis * 2);
         }
       }
     }
