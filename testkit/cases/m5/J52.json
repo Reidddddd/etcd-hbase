@@ -260,7 +260,9 @@
         "permitBindsProfileRegistryOperationGenerationAndBoundary",
         "permitFailsClosedForAnotherProfileScopeOrAfterItsScopeCloses",
         "permitRejectsAnUnaccountedGenerationOrNegativeBoundary",
-        "tombstoneRequiresAnExactDigestAndAccountedBoundary"
+        "tombstoneRequiresAnExactDigestAndAccountedBoundary",
+        "compactTargetRemainsFixedAcrossPinLimitsAndLaterPublications",
+        "permitRejectsNegativeCompactTargets"
       ]
     },
     {
@@ -414,7 +416,12 @@
         "ownerLossAfterCollectionCannotAdvanceDurableProgressAndAdmissionWaitsForProducer",
         "checkpointWaitsForPhysicalProducerAndCleanupBeforeMetadataCas",
         "failedProducerOrCleanupCannotPublishCheckpointProgress",
-        "durableOwnerChangeDuringDrainCannotAdvanceEvenWithAnUnchangedLocalToken"
+        "durableOwnerChangeDuringDrainCannotAdvanceEvenWithAnUnchangedLocalToken",
+        "laterPublicationsCannotEnlargeTheSelectedCompactionTask",
+        "completedTaskIsNotReopenedByLaterPublicationsOrAnOwnerTakeover",
+        "releasedPinRequiresWorkBeyondTheOlderCompletedBounds",
+        "anExistingWiderUnfinishedSweepKeepsItsAuthorizedBounds",
+        "aCompletedReceiptCannotSkipAnotherGenerationOrAFutureOwner"
       ],
       "kind": "surefire"
     },
@@ -698,7 +705,9 @@
         "aLostSummaryAcknowledgementIsRecoveredFromTheDurableControlValue",
         "verifiedShardsDoNotCompleteAnRpcBeforeTheSummaryIsDurable",
         "anOperationOrAuthorizationChangeDuringDrainCannotSealStaleReceipts",
-        "historyAndSystemTopologiesAreAggregatedIndependently"
+        "historyAndSystemTopologiesAreAggregatedIndependently",
+        "durableReceiptsSurviveOwnerTakeoverAndAnUnfinishedRefence",
+        "receiptsFromAFutureOwnerCannotBeSealed"
       ]
     },
     {

@@ -92,7 +92,7 @@ final class PhysicalGcReceiptScan {
         || checkpoint.bucketCount() != historyBuckets) {
       throw new IllegalArgumentException("history receipt binding differs");
     }
-    if (checkpoint.ownerEpoch() != owner.epoch() || checkpoint.generation() != generation()
+    if (checkpoint.ownerEpoch() > owner.epoch() || checkpoint.generation() != generation()
         || !checkpoint.operationId().equals(target.id()) || checkpoint.completedGeneration() != generation()
         || checkpoint.completedRevision() < target.revision()
         || checkpoint.completedSequence() < target.baseSequence()) return Optional.empty();
@@ -103,8 +103,10 @@ final class PhysicalGcReceiptScan {
     if (!checkpoint.plan().registries().equals(registries) || checkpoint.bucketCount() != systemBuckets) {
       throw new IllegalArgumentException("system receipt binding differs");
     }
-    if (checkpoint.maintenanceEpoch() != owner.epoch() || checkpoint.phase() != GcCheckpoint.Phase.SCANNING
-        || checkpoint.plan().generation() != generation() || !checkpoint.plan().operationId().equals(target.id())
+    // Completed facts survive a later fence pass and owner takeover; publishing still fences
+    // the current owner. A receipt from a future owner or another operation is never accepted.
+    if (checkpoint.maintenanceEpoch() > owner.epoch() || checkpoint.plan().generation() != generation()
+        || !checkpoint.plan().operationId().equals(target.id())
         || checkpoint.completion().generation() != generation()
         || !checkpoint.completion().covers(target.revision(), target.baseSequence())) return Optional.empty();
     return Optional.of(new Receipt(checkpoint.encode(), checkpoint.completion().revision(), checkpoint.completion().sequence()));

@@ -316,6 +316,31 @@ class PhysicalGcSummaryCycleTest {
     assertTrue(summary.covers(fixture.target, REGISTRIES, 2, 3));
   }
 
+  @Test
+  void durableReceiptsSurviveOwnerTakeoverAndAnUnfinishedRefence() {
+    var fixture = new Fixture();
+    fixture.historyEpoch = 1;
+    fixture.systemEpoch = 2;
+    fixture.receiptPhase = GcCheckpoint.Phase.FENCING;
+    fixture.run(TOTAL + 1);
+    var summary = fixture.state.get().physicalCompactionSummary().orElseThrow();
+    assertEquals(OWNER.epoch(), summary.ownerEpoch(), "publication must fence the current owner");
+    assertTrue(summary.covers(fixture.target, REGISTRIES, BUCKETS, BUCKETS));
+    verify(fixture.control).compareAndSet(any(), any(), any());
+  }
+
+  @Test
+  void receiptsFromAFutureOwnerCannotBeSealed() {
+    for (boolean history : new boolean[] {true, false}) {
+      var fixture = new Fixture();
+      if (history) fixture.historyEpoch = OWNER.epoch() + 1;
+      else fixture.systemEpoch = OWNER.epoch() + 1;
+      fixture.run(TOTAL + 1);
+      assertTrue(fixture.state.get().physicalCompactionSummary().isEmpty());
+      verify(fixture.control, never()).compareAndSet(any(), any(), any());
+    }
+  }
+
   private static final class Fixture {
     private final CommitControlStore control = mock(CommitControlStore.class);
     private final SystemRecordStore records = mock(SystemRecordStore.class);
@@ -333,6 +358,9 @@ class PhysicalGcSummaryCycleTest {
     private long historyRevision;
     private long historySequence;
     private long historyGeneration = 101;
+    private long historyEpoch = OWNER.epoch();
+    private long systemEpoch = OWNER.epoch();
+    private GcCheckpoint.Phase receiptPhase = GcCheckpoint.Phase.SCANNING;
     private InvocationId receiptOperation;
     private GcCheckpoint.RegistryBinding receiptRegistries = REGISTRIES;
     private int receiptBuckets;
@@ -378,7 +406,7 @@ class PhysicalGcSummaryCycleTest {
 
     private HistoryGcCheckpoint history(int bucket) {
       observed.add("KV:" + bucket);
-      return new HistoryGcCheckpoint(GROUP, PROFILE, REGISTRIES.kvIdentity(), 3, bucket, historyBuckets,
+      return new HistoryGcCheckpoint(GROUP, PROFILE, REGISTRIES.kvIdentity(), historyEpoch, bucket, historyBuckets,
           target.id(), 101, target.revision(), target.baseSequence(), Optional.empty(), Optional.empty(),
           0, true, historyRevision, historySequence, historyGeneration);
     }
@@ -388,9 +416,9 @@ class PhysicalGcSummaryCycleTest {
       var completed = blocked.contains(domain + ":" + bucket) ? blockedCompletion : Optional.of(systemCompletion.get());
       if (completed.isEmpty()) return Optional.empty();
       var plan = new GcCheckpoint.Plan(receiptOperation, 101, target.baseSequence(), target.revision(), receiptRegistries);
-      return Optional.of(new GcCheckpoint(GROUP, domain, 3, bucket, receiptBuckets, plan,
-          GcCheckpoint.Position.start(), GcCheckpoint.Position.start(), GcCheckpoint.Phase.SCANNING,
-          1, 1, true, 0, completed.orElseThrow()));
+      return Optional.of(new GcCheckpoint(GROUP, domain, systemEpoch, bucket, receiptBuckets, plan,
+          GcCheckpoint.Position.start(), GcCheckpoint.Position.start(), receiptPhase,
+          1, 1, receiptPhase == GcCheckpoint.Phase.SCANNING, 0, completed.orElseThrow()));
     }
 
     private void delayLastReceipt(CompletableFuture<Void> physical, CompletableFuture<Void> cleanup) {

@@ -516,6 +516,8 @@ J52_REQUIRED_TESTS = {
         'resolvesLostDeleteAcknowledgementAndReplansWhenANewerNativeWriteWins',
     },
     ('core', 'surefire', 'io.etcdhbase.core.commit.SystemRecordRetirementPermitTest'): {
+        'compactTargetRemainsFixedAcrossPinLimitsAndLaterPublications',
+        'permitRejectsNegativeCompactTargets',
         'derivedPermitOnlyNarrowsBoundsAndKeepsAuthorityProtectionsAndScope',
         'ordinaryCallersCannotMintRetirementPermits',
         'permitBindsProfileRegistryOperationGenerationAndBoundary',
@@ -621,6 +623,11 @@ J52_REQUIRED_TESTS = {
         'rejectsRowValueShardMismatchInClaimAndRead',
     },
     ('server', 'surefire', 'io.etcdhbase.server.commit.GcCheckpointCycleTest'): {
+        'laterPublicationsCannotEnlargeTheSelectedCompactionTask',
+        'completedTaskIsNotReopenedByLaterPublicationsOrAnOwnerTakeover',
+        'releasedPinRequiresWorkBeyondTheOlderCompletedBounds',
+        'anExistingWiderUnfinishedSweepKeepsItsAuthorizedBounds',
+        'aCompletedReceiptCannotSkipAnotherGenerationOrAFutureOwner',
         'savedProofResumesAndOnlySuccessfulDrainCanPublishItsContinuation',
         'checkpointWaitsForPhysicalProducerAndCleanupBeforeMetadataCas',
         'failedProducerOrCleanupCannotPublishCheckpointProgress',
@@ -705,6 +712,8 @@ J52_REQUIRED_TESTS = {
         'anOperationSummaryCannotBeChangedOrRegressAfterPublication',
     },
     ('server', 'surefire', 'io.etcdhbase.server.commit.PhysicalGcSummaryCycleTest'): {
+        'durableReceiptsSurviveOwnerTakeoverAndAnUnfinishedRefence',
+        'receiptsFromAFutureOwnerCannotBeSealed',
         'kvCompletionAloneCannotCompleteAnySystemDomain',
         'everyDomainAndBucketNeedsBothTargetBounds',
         'eofAndDefaultZeroBoundsAreNotCompletionReceipts',
