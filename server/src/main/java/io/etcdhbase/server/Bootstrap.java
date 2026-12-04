@@ -40,6 +40,7 @@ public final class Bootstrap implements AutoCloseable {
   private final RequestScopeInterceptor requests;
   private final RequestMetrics metrics;
   private final BoundListener boundListener;
+  private final ReloadableHandlerRegistry handlerRegistry;
   private final AtomicBoolean closed = new AtomicBoolean();
 
   private Bootstrap(
@@ -48,12 +49,14 @@ public final class Bootstrap implements AutoCloseable {
       String tableGroup,
       java.util.concurrent.ScheduledThreadPoolExecutor deadlines,
       RequestScopeInterceptor requests,
-      RequestMetrics metrics) {
+      RequestMetrics metrics,
+      ReloadableHandlerRegistry handlerRegistry) {
     this.server = server;
     this.boundListener = new BoundListener(host, server.getPort(), tableGroup);
     this.deadlines = deadlines;
     this.requests = requests;
     this.metrics = metrics;
+    this.handlerRegistry = handlerRegistry;
   }
 
   public static Bootstrap start(ListenerBinding binding) throws IOException {
@@ -65,7 +68,7 @@ public final class Bootstrap implements AutoCloseable {
         new RuntimeConfiguration.ResourceBudgets(65536, 64, 5000, 1048576, 2097152, 16, 0),
         null,
         new KvService(), new LeaseService(), new WatchService(), new AuthService(),
-        new ClusterService(), new MaintenanceService(), new RequestMetrics());
+        new ClusterService(), new MaintenanceService(), new RequestMetrics(), null);
   }
 
   static Bootstrap startConfigured(
@@ -116,16 +119,27 @@ public final class Bootstrap implements AutoCloseable {
       KvService kv, LeaseService lease, WatchService watch, AuthService auth,
       ClusterService cluster, MaintenanceService maintenance, RequestMetrics metrics)
       throws IOException {
+    return startConfigured(binding, resources, kv, lease, watch, auth, cluster, maintenance,
+        metrics, null);
+  }
+
+  /** Binds the listener with lifecycle-gated handlers that may be replaced during startup. */
+  static Bootstrap startConfigured(
+      RuntimeConfiguration.Listener binding, RuntimeConfiguration.ResourceBudgets resources,
+      KvService kv, LeaseService lease, WatchService watch, AuthService auth,
+      ClusterService cluster, MaintenanceService maintenance, RequestMetrics metrics,
+      RuntimeLifecycle lifecycle) throws IOException {
     String host = ListenerAddress.parse(binding.bindHost()).connectionName();
     if (host.equals("localhost")) host = "127.0.0.1";
     return start(host, binding.port(), binding.tableGroupId(), resources, binding.tls(),
-        kv, lease, watch, auth, cluster, maintenance, metrics);
+        kv, lease, watch, auth, cluster, maintenance, metrics, lifecycle);
   }
 
   private static Bootstrap start(
       String host, int port, String tableGroup, RuntimeConfiguration.ResourceBudgets resources,
       RuntimeConfiguration.Tls tls, KvService kv, LeaseService lease, WatchService watch, AuthService auth,
-      ClusterService cluster, MaintenanceService maintenance, RequestMetrics metrics) throws IOException {
+      ClusterService cluster, MaintenanceService maintenance, RequestMetrics metrics,
+      RuntimeLifecycle lifecycle) throws IOException {
     Objects.requireNonNull(kv, "kv");
     Objects.requireNonNull(lease, "lease");
     Objects.requireNonNull(watch, "watch");
@@ -145,21 +159,20 @@ public final class Bootstrap implements AutoCloseable {
             resources.maxConcurrentRequests(),
             Duration.ofMillis(resources.requestDeadlineMs()),
             resources.maxRequestBytes(),
-            metrics);
+            metrics,
+            lifecycle == null ? ignored -> java.util.Optional.empty()
+                : method -> RuntimeRpcAdmission.rejection(lifecycle, tableGroup, method));
+    var handlerRegistry = new ReloadableHandlerRegistry();
+    handlerRegistry.install(kv, watch, lease, auth, cluster, maintenance);
     NettyServerBuilder builder = NettyServerBuilder.forAddress(new InetSocketAddress(host, port))
         .maxInboundMessageSize(resources.maxRpcBytes())
-        .intercept(requests);
+        .intercept(requests)
+        .fallbackHandlerRegistry(handlerRegistry);
     if (tlsContext != null) builder.sslContext(tlsContext);
-    Server server = builder.addService(kv)
-        .addService(watch)
-        .addService(lease)
-        .addService(auth)
-        .addService(cluster)
-        .addService(maintenance)
-        .build();
+    Server server = builder.build();
     try {
       server.start();
-      return new Bootstrap(server, host, tableGroup, deadlines, requests, metrics);
+      return new Bootstrap(server, host, tableGroup, deadlines, requests, metrics, handlerRegistry);
     } catch (IOException | RuntimeException | Error failure) {
       server.shutdownNow();
       deadlines.shutdownNow();
@@ -188,12 +201,22 @@ public final class Bootstrap implements AutoCloseable {
 
   CompletionStage<Void> requestsDrained() { return requests.drained(); }
 
+  void stopAcceptingRequests() { requests.stopAcceptingRequests(); }
+
+  void cancelInFlightRequests() { requests.cancelInFlightRequests(); }
+
   public RequestMetrics metrics() {
     return metrics;
   }
 
   public BoundListener boundListener() {
     return boundListener;
+  }
+
+  void replaceRuntimeServices(KvService kv, LeaseService lease, WatchService watch,
+      AuthService auth, ClusterService cluster, MaintenanceService maintenance) {
+    if (closed.get()) return;
+    handlerRegistry.install(kv, watch, lease, auth, cluster, maintenance);
   }
 
   public void awaitTermination() throws InterruptedException {
@@ -216,27 +239,59 @@ public final class Bootstrap implements AutoCloseable {
 
   @Override
   public void close() {
+    close(RuntimeShutdownDeadline.afterMillis(RuntimeServer.DEFAULT_SHUTDOWN_TIMEOUT_MS));
+  }
+
+  void close(RuntimeShutdownDeadline deadline) {
+    Objects.requireNonNull(deadline, "deadline");
     if (!closed.compareAndSet(false, true)) {
       return;
     }
+    requests.drained().whenComplete((ignored, failure) -> deadlines.shutdownNow());
+    requests.stopAcceptingRequests();
     server.shutdown();
+    Throwable failure = null;
     try {
-      if (!server.awaitTermination(5, TimeUnit.SECONDS)) {
+      if (!server.awaitTermination(deadline.remainingNanos(), TimeUnit.NANOSECONDS)) {
         server.shutdownNow();
-        if (!server.awaitTermination(5, TimeUnit.SECONDS)) {
-          throw new IllegalStateException("gRPC skeleton did not terminate");
+        if (!server.awaitTermination(deadline.remainingNanos(), TimeUnit.NANOSECONDS)) {
+          failure = new IllegalStateException(
+              "gRPC listener did not terminate before the shared shutdown deadline");
         }
       }
     } catch (InterruptedException interrupted) {
       server.shutdownNow();
       Thread.currentThread().interrupt();
-    } finally {
+      failure = appendFailure(failure, new IllegalStateException(
+          "gRPC listener shutdown was interrupted", interrupted));
+    }
+    try {
+      requests.closeUntil(deadline.deadlineNanos());
+    } catch (RuntimeException | Error cleanup) {
+      failure = appendFailure(failure, cleanup);
+    }
+    if (requests.drained().toCompletableFuture().isDone()) {
+      deadlines.shutdownNow();
       try {
-        requests.close();
-      } finally {
-        deadlines.shutdownNow();
+        if (!deadlines.awaitTermination(deadline.remainingNanos(), TimeUnit.NANOSECONDS)) {
+          failure = appendFailure(failure, new IllegalStateException(
+              "gRPC deadline scheduler did not terminate before the shared shutdown deadline"));
+        }
+      } catch (InterruptedException interrupted) {
+        Thread.currentThread().interrupt();
+        failure = appendFailure(failure, new IllegalStateException(
+            "gRPC deadline scheduler shutdown was interrupted", interrupted));
       }
     }
+    if (failure instanceof Error fatal) throw fatal;
+    if (failure instanceof RuntimeException problem) throw problem;
+    if (failure != null) throw new IllegalStateException("gRPC listener cleanup failed", failure);
+  }
+
+  private static Throwable appendFailure(Throwable first, Throwable next) {
+    if (first == null) return next;
+    if (first != next) first.addSuppressed(next);
+    return first;
   }
 
   static ListenerBinding parseArguments(String[] arguments) {

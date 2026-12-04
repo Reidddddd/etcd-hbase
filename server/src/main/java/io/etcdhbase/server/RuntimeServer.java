@@ -2,6 +2,12 @@ package io.etcdhbase.server;
 
 import io.etcdhbase.admin.config.InitializationConfiguration.AuthenticationMode;
 import io.etcdhbase.core.lease.LeaseTimeSource;
+import io.etcdhbase.grpc.service.AuthService;
+import io.etcdhbase.grpc.service.ClusterService;
+import io.etcdhbase.grpc.service.KvService;
+import io.etcdhbase.grpc.service.LeaseService;
+import io.etcdhbase.grpc.service.MaintenanceService;
+import io.etcdhbase.grpc.service.WatchService;
 import io.etcdhbase.server.config.M3RuntimeConfiguration;
 import io.etcdhbase.server.config.M3RuntimeConfigurationLoader;
 import io.etcdhbase.server.config.RuntimeConfiguration;
@@ -13,73 +19,171 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.LongFunction;
 
 /** Owns all configured listeners and rolls back earlier binds when startup partially fails. */
 public final class RuntimeServer implements AutoCloseable {
+  private static final long MAX_DRAIN_PROPAGATION_MS = 1_000;
+  static final int DEFAULT_SHUTDOWN_TIMEOUT_MS = 20_000;
+  static final String SHUTDOWN_COMPLETE_MARKER = "runtime-server-shutdown=completed";
+
+  @FunctionalInterface
+  interface StartupObserver {
+    void authenticationReady(String tableGroup, RuntimeLifecycle.Snapshot snapshot);
+  }
+
+  private static final StartupObserver NO_STARTUP_OBSERVER = (group, snapshot) -> {};
+
   private final List<Bootstrap> listeners;
   private final M3RuntimeGroups groups;
   private final int shutdownTimeoutMs;
+  private final RuntimeLifecycle lifecycle;
   private final AtomicBoolean closed = new AtomicBoolean();
 
   private RuntimeServer(List<Bootstrap> listeners) {
-    this(listeners, null, 0);
+    this(listeners, null, DEFAULT_SHUTDOWN_TIMEOUT_MS, null);
   }
 
-  private RuntimeServer(List<Bootstrap> listeners, M3RuntimeGroups groups, int shutdownTimeoutMs) {
+  private RuntimeServer(List<Bootstrap> listeners, M3RuntimeGroups groups, int shutdownTimeoutMs,
+      RuntimeLifecycle lifecycle) {
     this.listeners = List.copyOf(listeners);
     this.groups = groups;
     this.shutdownTimeoutMs = shutdownTimeoutMs;
+    this.lifecycle = lifecycle;
   }
 
   /** Activates the configured local-development groups only after recovery and resource checks. */
   public static RuntimeServer startM3(RuntimeConfiguration configuration,
       M3RuntimeConfiguration activation) throws IOException {
-    return startM3Internal(configuration, activation, Optional.empty());
+    return startM3Internal(configuration, activation, Optional.empty(), NO_STARTUP_OBSERVER);
   }
 
   static RuntimeServer startM3WithLeaseTimeSource(RuntimeConfiguration configuration,
       M3RuntimeConfiguration activation, LongFunction<LeaseTimeSource> leaseTimeSourceFactory)
       throws IOException {
     return startM3Internal(configuration, activation,
-        Optional.of(Objects.requireNonNull(leaseTimeSourceFactory, "leaseTimeSourceFactory")));
+        Optional.of(Objects.requireNonNull(leaseTimeSourceFactory, "leaseTimeSourceFactory")),
+        NO_STARTUP_OBSERVER);
+  }
+
+  /** Package-private startup boundary used by process tests to hold authenticated recovery. */
+  static RuntimeServer startM3WithStartupObserver(RuntimeConfiguration configuration,
+      M3RuntimeConfiguration activation, StartupObserver startupObserver) throws IOException {
+    return startM3Internal(configuration, activation, Optional.empty(),
+        Objects.requireNonNull(startupObserver, "startupObserver"));
   }
 
   private static RuntimeServer startM3Internal(RuntimeConfiguration configuration,
       M3RuntimeConfiguration activation,
-      Optional<LongFunction<LeaseTimeSource>> leaseTimeSourceFactory) throws IOException {
+      Optional<LongFunction<LeaseTimeSource>> leaseTimeSourceFactory,
+      StartupObserver startupObserver) throws IOException {
     RuntimeConfigurationValidator.validate(configuration, 1);
     requireRuntimeActivation(configuration, true);
-    var groups = leaseTimeSourceFactory.isPresent()
-        ? M3RuntimeGroups.openWithLeaseTimeSource(
-            configuration, activation, leaseTimeSourceFactory.orElseThrow())
-        : M3RuntimeGroups.open(configuration, activation);
+    Set<String> tableGroups = configuration.listeners().stream()
+        .map(RuntimeConfiguration.Listener::tableGroupId)
+        .collect(java.util.stream.Collectors.toUnmodifiableSet());
+    RuntimeLifecycle lifecycle = new RuntimeLifecycle(tableGroups);
+    Map<String, RequestMetrics> metricsByGroup = new LinkedHashMap<>();
     List<Bootstrap> opened = new ArrayList<>();
+    M3RuntimeGroups groups = null;
     try {
       for (var listener : configuration.listeners()) {
+        RequestMetrics metrics = metricsByGroup.computeIfAbsent(
+            listener.tableGroupId(), ignored -> new RequestMetrics());
         opened.add(Bootstrap.startConfigured(listener, configuration.resources(),
-            groups.service(listener.tableGroupId()), groups.leaseService(listener.tableGroupId()),
-            groups.watchService(listener.tableGroupId()), groups.authService(listener.tableGroupId()),
-            groups.clusterService(listener.tableGroupId()),
-            groups.maintenanceService(listener.tableGroupId()),
-            groups.metrics(listener.tableGroupId())));
+            new KvService(), new LeaseService(), new WatchService(), new AuthService(),
+            new ClusterService(), new MaintenanceService(), metrics, lifecycle));
       }
-      if (!groups.isReady()) throw new IllegalStateException("M3 table group lost readiness during startup");
-      return new RuntimeServer(opened, groups, activation.shutdownTimeoutMs());
+
+      M3RuntimeGroups.StartupListener startupListener = new M3RuntimeGroups.StartupListener() {
+        @Override
+        public void servicesReady(String group, M3TableGroupRuntime runtime,
+            RuntimeLifecycle.RuntimeHealthSource healthSource) {
+          List<Bootstrap> groupListeners = opened.stream()
+              .filter(listener -> listener.boundListener().tableGroupId().equals(group)).toList();
+          if (groupListeners.isEmpty()) {
+            throw new IllegalStateException("table group has no bound listener: " + group);
+          }
+          for (Bootstrap listener : groupListeners) {
+            listener.replaceRuntimeServices(runtime.kvService(), runtime.leaseService(),
+                runtime.watchService(), runtime.authService(), runtime.clusterService(),
+                runtime.maintenanceService());
+          }
+          lifecycle.authenticationReady(group);
+          lifecycle.beginRecovery();
+          startupObserver.authenticationReady(group, lifecycle.snapshot());
+          lifecycle.monitorGroupHealth(group, healthSource);
+          lifecycle.refreshGroupHealth(group);
+        }
+
+        @Override
+        public void groupReady(String group, M3TableGroupRuntime runtime) {
+          lifecycle.refreshGroupHealth(group);
+        }
+
+        @Override
+        public void startupFailed() {
+          stopStartupAdmission(lifecycle, opened);
+        }
+
+        @Override
+        public void cancelInFlightRequests() {
+          RuntimeServer.cancelInFlightRequests(opened);
+        }
+
+        @Override
+        public java.util.concurrent.CompletableFuture<Void> requestsDrained() {
+          return RuntimeServer.requestsDrained(opened);
+        }
+      };
+
+      groups = M3RuntimeGroups.openForRuntimeServer(configuration, activation, leaseTimeSourceFactory,
+          metricsByGroup, startupListener);
+      if (!groups.isReady() || !lifecycle.snapshot().allDataReady()) {
+        throw new IllegalStateException("M3 table group lost readiness during startup");
+      }
+      return new RuntimeServer(opened, groups, activation.shutdownTimeoutMs(), lifecycle);
     } catch (IOException | RuntimeException | Error failure) {
-      try { closeAll(opened); }
-      catch (RuntimeException | Error cleanup) { if (cleanup != failure) failure.addSuppressed(cleanup); }
-      try { groups.closeAfterRequests(requestsDrained(opened)); }
-      catch (RuntimeException | Error cleanup) { if (cleanup != failure) failure.addSuppressed(cleanup); }
-      try { groups.drained().get(activation.shutdownTimeoutMs(), TimeUnit.MILLISECONDS); }
-      catch (Exception cleanup) {
-        if (cleanup instanceof InterruptedException) Thread.currentThread().interrupt();
+      RuntimeShutdownDeadline shutdownDeadline =
+          RuntimeShutdownDeadline.afterMillis(activation.shutdownTimeoutMs());
+      try { stopStartupAdmission(lifecycle, opened); }
+      catch (RuntimeException | Error cleanup) {
         if (cleanup != failure) failure.addSuppressed(cleanup);
+      }
+      if (groups != null) {
+        try { groups.stopBackgroundTaskClaiming(); }
+        catch (RuntimeException | Error cleanup) {
+          if (cleanup != failure) failure.addSuppressed(cleanup);
+        }
+        try { groups.withdrawMemberAdvertisements(shutdownDeadline); }
+        catch (RuntimeException | Error cleanup) {
+          if (cleanup != failure) failure.addSuppressed(cleanup);
+        }
+      }
+      try { cancelInFlightRequests(opened); }
+      catch (RuntimeException | Error cleanup) {
+        if (cleanup != failure) failure.addSuppressed(cleanup);
+      }
+      try { closeAll(opened, shutdownDeadline); }
+      catch (RuntimeException | Error cleanup) { if (cleanup != failure) failure.addSuppressed(cleanup); }
+      if (groups != null) {
+        try { groups.closeAfterRequests(requestsDrained(opened), shutdownDeadline); }
+        catch (RuntimeException | Error cleanup) {
+          if (cleanup != failure) failure.addSuppressed(cleanup);
+        }
+        try { groups.drained().get(shutdownDeadline.remainingNanos(), TimeUnit.NANOSECONDS); }
+        catch (Exception cleanup) {
+          if (cleanup instanceof InterruptedException) Thread.currentThread().interrupt();
+          if (cleanup != failure) failure.addSuppressed(cleanup);
+        }
       }
       throw failure;
     }
@@ -95,8 +199,10 @@ public final class RuntimeServer implements AutoCloseable {
       }
       return new RuntimeServer(opened);
     } catch (IOException | RuntimeException | Error failure) {
+      RuntimeShutdownDeadline shutdownDeadline =
+          RuntimeShutdownDeadline.afterMillis(DEFAULT_SHUTDOWN_TIMEOUT_MS);
       try {
-        closeAll(opened);
+        closeAll(opened, shutdownDeadline);
       } catch (RuntimeException | Error cleanup) {
         failure.addSuppressed(cleanup);
       }
@@ -137,8 +243,15 @@ public final class RuntimeServer implements AutoCloseable {
     return listeners.stream().map(Bootstrap::metrics).toList();
   }
 
-  /** Current local activation state; a bound protocol skeleton alone is never data-ready. */
-  public boolean dataReady() { return !closed.get() && groups != null && groups.isReady(); }
+  /** Liveness is independent of table-group readiness and remains true while draining. */
+  public boolean live() {
+    return lifecycle == null ? !closed.get() : lifecycle.live();
+  }
+
+  /** Current data readiness is projected from the same lifecycle owner used by RPC admission. */
+  public boolean dataReady() {
+    return lifecycle != null && lifecycle.snapshot().allDataReady();
+  }
 
   M3TableGroupRuntime tableGroupRuntime(String tableGroupId) {
     if (groups == null) throw new IllegalStateException("M3 runtime is not active");
@@ -152,22 +265,105 @@ public final class RuntimeServer implements AutoCloseable {
   @Override
   public void close() {
     if (!closed.compareAndSet(false, true)) return;
+    RuntimeShutdownDeadline shutdownDeadline =
+        RuntimeShutdownDeadline.afterMillis(shutdownTimeoutMs);
     Throwable failure = null;
-    try { closeAll(listeners); }
-    catch (RuntimeException | Error cleanup) { failure = cleanup; }
-    if (groups != null) {
+    if (lifecycle != null) {
       try {
-        groups.closeAfterRequests(requestsDrained(listeners));
-        groups.drained().get(shutdownTimeoutMs, TimeUnit.MILLISECONDS);
-      } catch (Exception | Error cleanup) {
-        if (cleanup instanceof InterruptedException) Thread.currentThread().interrupt();
-        if (failure == null) failure = cleanup;
-        else if (failure != cleanup) failure.addSuppressed(cleanup);
+        lifecycle.beginDraining();
+      } catch (RuntimeException | Error cleanup) {
+        failure = appendFailure(failure, cleanup);
+      }
+      if (groups != null) {
+        try {
+          groups.withdrawMemberAdvertisements(shutdownDeadline);
+        } catch (RuntimeException | Error cleanup) {
+          failure = appendFailure(failure, cleanup);
+        }
+      }
+      try {
+        long propagationWait = shutdownDeadline.limitWaitNanos(
+            TimeUnit.MILLISECONDS.toNanos(drainPropagationWindowMs()));
+        if (propagationWait > 0) TimeUnit.NANOSECONDS.sleep(propagationWait);
+      } catch (InterruptedException interrupted) {
+        Thread.currentThread().interrupt();
+        failure = appendFailure(failure,
+            new IllegalStateException("runtime drain propagation wait was interrupted", interrupted));
+      }
+      lifecycle.stopAcceptingRequests();
+      for (Bootstrap listener : listeners) {
+        try { listener.stopAcceptingRequests(); }
+        catch (RuntimeException | Error cleanup) { failure = appendFailure(failure, cleanup); }
+      }
+      if (groups != null) {
+        try { groups.stopBackgroundTaskClaiming(); }
+        catch (RuntimeException | Error cleanup) { failure = appendFailure(failure, cleanup); }
+      }
+      for (Bootstrap listener : listeners) {
+        try { listener.cancelInFlightRequests(); }
+        catch (RuntimeException | Error cleanup) { failure = appendFailure(failure, cleanup); }
       }
     }
+    if (groups != null) {
+      try { groups.closeAfterRequests(requestsDrained(listeners), shutdownDeadline); }
+      catch (RuntimeException | Error cleanup) { failure = appendFailure(failure, cleanup); }
+    }
+    try { closeAll(listeners, shutdownDeadline); }
+    catch (RuntimeException | Error cleanup) { failure = appendFailure(failure, cleanup); }
+    if (groups != null) {
+      try {
+        groups.drained().get(shutdownDeadline.remainingNanos(), TimeUnit.NANOSECONDS);
+      } catch (java.util.concurrent.TimeoutException timeout) {
+        failure = appendFailure(failure, new IllegalStateException(
+            "table-group resources did not drain before the shared shutdown deadline; "
+                + "asynchronous cleanup still owns undrained resources",
+            timeout));
+      } catch (Exception | Error cleanup) {
+        if (cleanup instanceof InterruptedException) Thread.currentThread().interrupt();
+        failure = appendFailure(failure, cleanup);
+      }
+    }
+    if (lifecycle != null && failure == null) lifecycle.stopped();
     if (failure instanceof Error fatal) throw fatal;
     if (failure instanceof RuntimeException problem) throw problem;
     if (failure != null) throw new IllegalStateException("runtime cleanup did not complete", failure);
+  }
+
+  private long drainPropagationWindowMs() {
+    return Math.max(1, Math.min(MAX_DRAIN_PROPAGATION_MS, shutdownTimeoutMs / 4L));
+  }
+
+  private static Throwable appendFailure(Throwable failure, Throwable additional) {
+    if (failure == null) return additional;
+    if (failure != additional) failure.addSuppressed(additional);
+    return failure;
+  }
+
+  private static void stopStartupAdmission(
+      RuntimeLifecycle lifecycle, List<Bootstrap> listeners) {
+    Throwable failure = null;
+    try { lifecycle.beginDrainingAndStopAcceptingRequests(); }
+    catch (RuntimeException | Error cleanup) { failure = appendFailure(failure, cleanup); }
+    for (Bootstrap listener : listeners) {
+      try { listener.stopAcceptingRequests(); }
+      catch (RuntimeException | Error cleanup) { failure = appendFailure(failure, cleanup); }
+    }
+    throwCleanupFailure("startup request admission shutdown failed", failure);
+  }
+
+  private static void cancelInFlightRequests(List<Bootstrap> listeners) {
+    Throwable failure = null;
+    for (Bootstrap listener : listeners) {
+      try { listener.cancelInFlightRequests(); }
+      catch (RuntimeException | Error cleanup) { failure = appendFailure(failure, cleanup); }
+    }
+    throwCleanupFailure("startup request cancellation failed", failure);
+  }
+
+  private static void throwCleanupFailure(String description, Throwable failure) {
+    if (failure instanceof Error fatal) throw fatal;
+    if (failure instanceof RuntimeException problem) throw problem;
+    if (failure != null) throw new IllegalStateException(description, failure);
   }
 
   private static void closeAll(List<Bootstrap> opened) {
@@ -178,6 +374,19 @@ public final class RuntimeServer implements AutoCloseable {
       } catch (RuntimeException | Error failure) {
         if (first == null) first = failure;
         else first.addSuppressed(failure);
+      }
+    }
+    if (first instanceof Error fatal) throw fatal;
+    if (first instanceof RuntimeException failure) throw failure;
+  }
+
+  private static void closeAll(List<Bootstrap> opened, RuntimeShutdownDeadline deadline) {
+    Throwable first = null;
+    for (var listener : opened.reversed()) {
+      try {
+        listener.close(deadline);
+      } catch (RuntimeException | Error failure) {
+        first = appendFailure(first, failure);
       }
     }
     if (first instanceof Error fatal) throw fatal;
@@ -213,7 +422,11 @@ public final class RuntimeServer implements AutoCloseable {
         activated = start(configuration);
       }
       try (RuntimeServer server = activated) {
-        Thread hook = new Thread(server::close, "runtime-server-shutdown");
+        Thread hook = new Thread(() -> {
+          server.close();
+          System.out.println(SHUTDOWN_COMPLETE_MARKER);
+          System.out.flush();
+        }, "runtime-server-shutdown");
         Runtime.getRuntime().addShutdownHook(hook);
         try {
           System.out.println(

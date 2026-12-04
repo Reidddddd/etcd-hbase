@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import copy
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -16,11 +17,12 @@ import sys
 import tempfile
 import uuid
 import xml.etree.ElementTree as ET
+from m0_evidence import validate_runtime as validate_j09_runtime
 
 
 REPO = Path(__file__).resolve().parents[2]
 REGISTRY = REPO / "testkit/cases/m5"
-KNOWN_TASKS = {f"J{number}" for number in range(50, 60)}
+KNOWN_TASKS = {f"J{number}" for number in range(50, 60)} | {"J56.2", "J56.3"}
 TASK_SCHEMA = "etcd-hbase-m5-task/v1"
 RUN_SCHEMA = "etcd-hbase-m5-run/v1"
 PROTOCOL = "etcd-v3.5.23"
@@ -28,10 +30,72 @@ TASK_KEYS = {
     "schema", "task", "status", "scope", "execution_profile", "maven_reactor",
     "maven_profiles", "backend_adapters", "layouts", "scenarios", "tests",
 }
+J56_TASK_KEYS = {"schema", "task", "status", "scope", "execution_profile", "maven_reactor", "package_contract"}
 TEST_KEYS = {"module", "kind", "class", "methods"}
 COMMANDS = {"registry-check", "report-tests", "maven-verify", "report-verify"}
+J56_PACKAGE_COMMANDS = {
+    "registry-check", "report-tests", "package-build", "package-stage",
+    "packaged-runtime", "runtime-image", "report-verify",
+}
+J56_RUNTIME_PACKAGE_TASKS = {"J56.2", "J56.3"}
+J56_RUNTIME_PACKAGE_COMMANDS = {"j56-package-source"}
 MODULES = {"protocol", "spi", "core", "hbase", "grpc", "admin", "server"}
 TEST_KINDS = {"surefire", "failsafe"}
+J56_PACKAGE_CONTRACT = {
+    "build": {"profile": "m0-public", "phase": "install", "runs": 2,
+              "identical_jar_hashes": True, "artifact_only": True, "test_execution": "not-run"},
+    "runtime": {"source": "installed-jars", "start": True, "graceful_shutdown": True,
+                 "grpc_probe": "Unimplemented"},
+    "image": {"user": "65532:65532", "read_only_root": True, "network": "none",
+              "memory_bytes": 536870912, "pids_limit": 256,
+              "tmpfs": {"path": "/tmp", "size_bytes": 67108864, "exec": True, "nosuid": True},
+              "secret_mount": {"destination": "/run/secrets/j56-test", "type": "bind", "read_only": True,
+                               "synthetic_fixture_only": True},
+              "declared_volumes": [], "application_persistent_mounts": [],
+              "tls_handshake": "not-run", "kubernetes_pvc_manifest": "not-run"},
+}
+J56_2_SCENARIOS = {
+    "independent-table-group-capability-readiness",
+    "tls-authenticate-during-recovery-data-rpc-unavailable-until-ready",
+    "same-candidate-j56-runtime-package",
+}
+J56_2_REQUIRED_TESTS = {
+    ("server", "surefire", "io.etcdhbase.server.RuntimeLifecycleTest"):
+        {"projectsIndependentGroupCapabilitiesOnlyAfterRecovery"},
+    ("server", "failsafe", "io.etcdhbase.server.M5AuthenticateGatewayProcessIT"):
+        {"authenticatesDuringRecoveryAndGatesDataUntilReady"},
+}
+J56_2_PACKAGE_INPUT_SCHEMA = "etcd-hbase-m5-j56.2-package-input/v1"
+J56_3_PACKAGE_INPUT_SCHEMA = "etcd-hbase-m5-j56.3-package-input/v1"
+J56_3_SCENARIOS = {
+    "readiness-and-member-advertisement-withdraw-before-admission-closes",
+    "shared-shutdown-deadline-bounds-member-revocation-and-cleanup",
+    "keepalive-children-and-watch-creates-stop-after-propagation-window",
+    "unselected-requests-cancel-and-selected-publication-keeps-service-scope",
+    "same-candidate-j56-package-sigterm-completes-production-shutdown-hook",
+}
+J56_3_REQUIRED_TESTS = {
+    ("server", "surefire", "io.etcdhbase.server.RuntimeShutdownBudgetTest"):
+        {"allShutdownPhasesAndOperationScopesUseTheSameAbsoluteDeadline",
+         "expiredDeadlineCannotGiveAWaiterANewBudget"},
+    ("server", "surefire", "io.etcdhbase.server.RuntimeRpcAdmissionTest"):
+        {"withdrawsReadinessBeforeClosingAdmissionAfterTheDrainWindow"},
+    ("server", "surefire", "io.etcdhbase.server.M3RuntimeGroupsTest"):
+        {"memberAdvertisementRequiresExplicitIdentityAndUsableClientUrl",
+         "memberAdvertisementShutdownWaitsForServiceScopeAndPhysicalProducer"},
+    ("server", "surefire", "io.etcdhbase.server.RuntimeServerTest"):
+        {"startsMultipleLoopbackAliasesAndClosesIdempotently"},
+    ("server", "surefire", "io.etcdhbase.server.commit.BoundedPublicationHandoffTest"):
+        {"closeWaitsForAcceptedWorkAndActualServiceCleanup",
+         "closedRequestCancelsBeforeTransferWithoutStartingServiceWork",
+         "transferredPhysicalProducerKeepsParentAndHandoffCapacityUntilItStops"},
+    ("grpc", "surefire", "io.etcdhbase.grpc.RequestScopeInterceptorTest"):
+        {"drainKeepsRequestAdmittedUntilItsPhysicalProducerStops",
+         "drainRejectsKeepAliveChildrenButAllowsWatchCancellation",
+         "drainStopsNewCallsAndCancelsExistingStreamScopes"},
+    ("server", "failsafe", "io.etcdhbase.server.M5AuthenticateGatewayProcessIT"):
+        {"sigtermCompletesShutdownHookAfterWithdrawingTheConfiguredMemberAdvertisement"},
+}
 J50_SCENARIOS = {
     "opaque-token-and-encrypted-credential-envelope",
     "actual-user-authentication-and-permission-check",
@@ -320,12 +384,22 @@ def _validate_registry(registry: Path = REGISTRY) -> dict[str, dict[str, object]
 
 
 def _validate_task(task: dict[str, object], path: Path, repo: Path) -> None:
-    if set(task) != TASK_KEYS:
-        raise ReportError(f"task fields are missing or unknown in {path.name}")
     task_id = _legal_task(task.get("task"))
-    if (task.get("schema") != TASK_SCHEMA or task.get("status") != "executable"
-            or task.get("scope") != "public"
-            or task.get("maven_reactor") != "server"):
+    expected_keys = J56_TASK_KEYS if task_id == "J56" else TASK_KEYS
+    if set(task) != expected_keys:
+        raise ReportError(f"task fields are missing or unknown in {path.name}")
+    if task.get("schema") != TASK_SCHEMA or task.get("status") != "executable" or task.get("scope") != "public":
+        raise ReportError(f"task metadata is invalid in {path.name}")
+    if task_id == "J56":
+        _validate_j56(task)
+        return
+    if task_id == "J56.3":
+        if (task.get("maven_reactor") != "server"
+                or task.get("execution_profile") != "m5-j56.3-public"):
+            raise ReportError("J56.3 task metadata is invalid")
+        _validate_j56_3(task, repo)
+        return
+    if task.get("maven_reactor") != "server":
         raise ReportError(f"task metadata is invalid in {path.name}")
     profile = task.get("execution_profile")
     if not isinstance(profile, str) or profile != f"m5-{task_id.lower()}-public":
@@ -342,8 +416,56 @@ def _validate_task(task: dict[str, object], path: Path, repo: Path) -> None:
         _validate_j54(task, repo)
     elif task_id == "J55":
         _validate_j55(task, repo)
+    elif task_id == "J56.2":
+        _validate_j56_2(task, repo)
     else:
         raise ReportError(f"registered task lacks an implemented verifier contract: {task_id}")
+
+
+def _validate_j56(task: dict[str, object]) -> None:
+    if task.get("execution_profile") != "m5-j56-package-only" or task.get("maven_reactor") != "root":
+        raise ReportError("J56 must be registered as the root-reactor package-only gate")
+    if task.get("package_contract") != J56_PACKAGE_CONTRACT:
+        raise ReportError("J56 package contract is incomplete or differs from the verifier")
+
+
+def _validate_j56_2(task: dict[str, object], repo: Path) -> None:
+    if task.get("backend_adapters") != ["kerberos-password"]:
+        raise ReportError("J56.2 must use the real Kerberos password authentication adapter")
+    if task.get("layouts") != ["auth-control", "secure-hbase-data"]:
+        raise ReportError("J56.2 must cover the real auth-control and secure HBase data layouts")
+    scenarios = task.get("scenarios")
+    if (not isinstance(scenarios, list) or any(not isinstance(value, str) for value in scenarios)
+            or len(scenarios) != len(set(scenarios)) or set(scenarios) != J56_2_SCENARIOS):
+        raise ReportError("J56.2 startup readiness scenarios are incomplete or unknown")
+    profiles = [{"module": "server", "id": "m5-j56.2-public"}]
+    if task.get("maven_profiles") != profiles:
+        raise ReportError("J56.2 must declare its isolated server execution profile")
+    for entry in profiles:
+        _validate_maven_profile(repo, entry["module"], entry["id"])
+    found = _validate_suites(task, repo, "J56.2", J56_2_REQUIRED_TESTS, {"server"})
+    if ("server", "failsafe", "io.etcdhbase.server.M5AuthenticateGatewayProcessIT") not in found:
+        raise ReportError("J56.2 must execute the real packaged-process readiness integration test")
+
+
+def _validate_j56_3(task: dict[str, object], repo: Path) -> None:
+    if task.get("backend_adapters") != ["kerberos-password"]:
+        raise ReportError("J56.3 must use the real Kerberos password authentication adapter")
+    if task.get("layouts") != ["auth-control", "secure-hbase-data"]:
+        raise ReportError("J56.3 must cover the real auth-control and secure HBase data layouts")
+    scenarios = task.get("scenarios")
+    if (not isinstance(scenarios, list) or any(not isinstance(value, str) for value in scenarios)
+            or len(scenarios) != len(set(scenarios)) or set(scenarios) != J56_3_SCENARIOS):
+        raise ReportError("J56.3 drain and SIGTERM scenarios are incomplete or unknown")
+    # Reuse the already locked Failsafe profile and included process suite; do not edit server/pom.xml.
+    profiles = [{"module": "server", "id": "m5-j56.2-public"}]
+    if task.get("maven_profiles") != profiles:
+        raise ReportError("J56.3 must reuse the isolated J56.2 server execution profile")
+    for entry in profiles:
+        _validate_maven_profile(repo, entry["module"], entry["id"])
+    found = _validate_suites(task, repo, "J56.3", J56_3_REQUIRED_TESTS, {"grpc", "server"})
+    if ("server", "failsafe", "io.etcdhbase.server.M5AuthenticateGatewayProcessIT") not in found:
+        raise ReportError("J56.3 must execute the real packaged-process SIGTERM test")
 
 
 def _validate_j50(task: dict[str, object], path: Path, repo: Path) -> None:
@@ -1396,6 +1518,7 @@ def _validate_maven_profile(repo: Path, module: str, profile_id: str) -> None:
             "**/GcCheckpointCycleIT.java", "**/J52PhysicalCompactIT.java",
             "**/M3RuntimeIT.java", "**/M5AuthenticateGatewayProcessIT.java",
         },
+        ("m5-j56.2-public", "server"): {"**/M5AuthenticateGatewayProcessIT.java"},
         ("m5-j52-public", "hbase"): {
             "**/J52HistoryCollectionIT.java", "**/HBaseSystemRecordRetirementIT.java",
             "**/HBaseSystemRecordClosureIT.java", "**/InvocationWindowCloserIT.java",
@@ -1422,7 +1545,8 @@ def _validate_maven_profile(repo: Path, module: str, profile_id: str) -> None:
     }.get((profile_id, module), set())
     if not required.issubset(includes):
         raise ReportError(f"execution profile does not include required IT: {module}/{profile_id}")
-    if (module == "server" and profile_id in {"m5-j50-public", "m5-j51-public", "m5-j52-public"}
+    if (module == "server" and profile_id in {
+            "m5-j50-public", "m5-j51-public", "m5-j52-public", "m5-j56.2-public"}
             and configuration.findtext("m:reuseForks", namespaces=namespace) != "false"):
         raise ReportError(f"{profile_id[3:6].upper()} server profile must isolate Kerberos MiniKDC tests by JVM")
     if (module == "admin" and profile_id == "m5-j55-public"
@@ -1437,6 +1561,8 @@ def _validate_all(registered: dict[str, dict[str, object]]) -> None:
 
 
 def _maven_selectors(task: dict[str, object]) -> tuple[str, str]:
+    if task.get("task") == "J56":
+        raise ReportError("J56 is package-only and has no Maven test selectors")
     surefire: set[str] = set()
     failsafe: dict[str, set[str]] = {}
     for entry in task["tests"]:
@@ -1509,7 +1635,7 @@ def init_run(repo: Path, task_id: str, scope: str, artifact_root: Path) -> None:
         raise ReportError("M5 run scope must be public")
     if artifact_root.is_symlink() or not artifact_root.is_dir() or any(artifact_root.iterdir()):
         raise ReportError("M5 run requires a new empty artifact directory")
-    if task_id in {"J52", "J53", "J54", "J55"}:
+    if task_id in ({"J52", "J53", "J54", "J55"} | J56_RUNTIME_PACKAGE_TASKS):
         for entry in task["tests"]:
             report = (repo / entry["module"] / "target" / f"{entry['kind']}-reports"
                       / f"TEST-{entry['class']}.xml")
@@ -1517,6 +1643,26 @@ def init_run(repo: Path, task_id: str, scope: str, artifact_root: Path) -> None:
                 raise ReportError(f"{task_id} selected report must not be a symbolic link")
             report.unlink(missing_ok=True)
     registry_path = repo / "testkit/cases/m5" / f"{task_id}.json"
+    if task_id == "J56":
+        run = {
+            "schema": RUN_SCHEMA,
+            "run_id": str(uuid.uuid4()),
+            "task": task_id,
+            "scope": scope,
+            "status": "running",
+            "started_at": _utc_now(),
+            "finished_at": None,
+            "source": _source_snapshot(repo),
+            "execution_profile": task["execution_profile"],
+            "package_contract": task["package_contract"],
+            "toolchain": _java_version(repo),
+            "registry_sha256": hashlib.sha256(registry_path.read_bytes()).hexdigest(),
+            "test_execution": "not-run",
+            "commands": [],
+            "reports": [],
+        }
+        _write_json(artifact_root / "run.json", run)
+        return
     profiles = task["maven_profiles"]
     run = {
         "schema": RUN_SCHEMA,
@@ -1566,16 +1712,33 @@ def init_run(repo: Path, task_id: str, scope: str, artifact_root: Path) -> None:
             "bootstrap recovery after all Pods are recreated",
             "target-environment acceptance",
         ]
+    if task_id == "J56.2":
+        run["unverified"] = [
+            "automatic member-directory advertisement and withdrawal under the J54 contract",
+            "Kubernetes probes, rolling behavior, and target-environment acceptance",
+        ]
+    if task_id == "J56.3":
+        run["unverified"] = [
+            "J56.3b forced termination and new-owner takeover from persisted decisions",
+            "J56.3c complete resource release, late resource cleanup, and provider retirement",
+            "Kubernetes shutdown, rolling behavior, and target-environment acceptance",
+        ]
     _write_json(artifact_root / "run.json", run)
 
 
 def record_command(run_file: Path, name: str, exit_code: int,
                    started_at: str, finished_at: str, stdout: str, stderr: str) -> None:
-    if name not in COMMANDS | {"native-oracle", "etcdctl-install", "etcdctl-version"}:
-        raise ReportError(f"unknown M5 verification command: {name}")
     run = _read_json(run_file)
     if run.get("schema") != RUN_SCHEMA or run.get("status") != "running":
         raise ReportError("M5 command cannot be attached to a non-running report")
+    task_id = _legal_task(run.get("task"))
+    allowed_commands = J56_PACKAGE_COMMANDS if task_id == "J56" else COMMANDS | {"native-oracle"}
+    if task_id == "J54":
+        allowed_commands |= {"etcdctl-install", "etcdctl-version"}
+    if task_id in J56_RUNTIME_PACKAGE_TASKS:
+        allowed_commands |= J56_RUNTIME_PACKAGE_COMMANDS
+    if name not in allowed_commands:
+        raise ReportError(f"unknown M5 verification command: {name}")
     commands = run.get("commands")
     if not isinstance(commands, list) or any(item.get("name") == name for item in commands):
         raise ReportError(f"duplicate or invalid M5 command record: {name}")
@@ -1634,13 +1797,294 @@ def _test_report(path: Path) -> tuple[int, int, int, int, set[str]]:
     return tests, failures, errors, skipped, testcase_names
 
 
-def verify_reports(repo: Path, task_id: str, artifact_root: Path) -> None:
+def _reject_artifact_symlinks(directory: Path) -> None:
+    if directory.is_symlink() or not directory.is_dir():
+        raise ReportError(f"J56 package evidence directory is missing or unsafe: {directory.name}")
+    for path in directory.rglob("*"):
+        if path.is_symlink():
+            raise ReportError(f"J56 package evidence contains a symbolic link: {path.name}")
+
+
+def _validate_j56_build(run: dict[str, object], artifact_root: Path) -> dict[str, object]:
+    source = run.get("source")
+    if (not isinstance(source, dict) or source.get("working_tree_clean") is not True
+            or source.get("changed_files") != []):
+        raise ReportError("J56 package build must start from a committed, clean source tree")
+    summary = _read_json(artifact_root / "reproducible/summary.json")
+    if (summary.get("phase") != "J09-artifact-only" or summary.get("artifact_only") is not True
+            or summary.get("test_execution") != "not-run" or summary.get("identical_jars") is not True
+            or summary.get("tracked_dirty") is not False or summary.get("checkout") != source.get("head")
+            or summary.get("source_tree") != source.get("tree")):
+        raise ReportError("J56 artifact build is not reproducible evidence for this clean checkout")
+    expected_command = ["-B", "-ntp", "-Pm0-public", "-DskipTests=true", "-DskipITs=true",
+                        "-Dj03.skipWire=true", "clean", "install"]
+    if summary.get("command") != expected_command:
+        raise ReportError("J56 artifact-only Maven command must skip Surefire and Failsafe execution")
+    expected_builds = [
+        {"run": run_number, "test_execution": "not-run",
+         "test_report_files": [], "test_summary_lines": 0}
+        for run_number in (1, 2)
+    ]
+    if summary.get("builds") != expected_builds:
+        raise ReportError("J56 requires two artifact-only builds with no Maven test reports or run summaries")
+    jars = summary.get("jars")
+    expected_modules = MODULES | {"testkit"}
+    if not isinstance(jars, dict) or len(jars) != 9:
+        raise ReportError("J56 reproducible build JAR inventory is incomplete")
+    if any(not isinstance(path, str) or Path(path).is_absolute() or ".." in Path(path).parts
+           or not path.endswith(".jar") or not isinstance(digest, str)
+           or not re.fullmatch(r"[0-9a-f]{64}", digest) for path, digest in jars.items()):
+        raise ReportError("J56 reproducible build contains an invalid JAR path or digest")
+    module_paths = {Path(path).parts[0] for path in jars}
+    if module_paths != expected_modules or sum(path.endswith("-tests.jar") for path in jars) != 1:
+        raise ReportError("J56 reproducible build does not contain the locked project module JAR set")
+    for run_number in (1, 2):
+        build = _read_json(artifact_root / f"reproducible/run-{run_number}/summary.json")
+        forbidden = {"tests", "failures", "errors", "skipped", "suites"}
+        if (build.get("run") != run_number or build.get("jars") != jars
+                or build.get("test_execution") != "not-run"
+                or build.get("test_report_files") != []
+                or type(build.get("test_summary_lines")) is not int
+                or build.get("test_summary_lines") != 0
+                or forbidden.intersection(build)):
+            raise ReportError("J56 artifact-only run contains missing or misleading test evidence")
+    runtime_manifest = _read_json(artifact_root / "runtime/runtime-dependencies.json")
+    if (runtime_manifest.get("source_checkout") != summary.get("checkout")
+            or runtime_manifest.get("source_tree") != summary.get("source_tree")):
+        raise ReportError("J56 runtime package does not match the verified source tree")
+    return summary
+
+
+def _validate_j56_image(repo: Path, image: dict[str, object], command_exit: int) -> str:
+    if image.get("status") == "unavailable":
+        if (command_exit != 2 or image.get("image_test_passed") is not False
+                or image.get("reason") not in {"docker-cli-unavailable", "default-local-docker-daemon-unavailable"}):
+            raise ReportError("J56 Docker availability must remain an explicit not-run result")
+        return "incomplete"
+    lock = _read_json(repo / "build/dependency-lock.json").get("runtimeImage")
+    if not isinstance(lock, dict):
+        raise ReportError("J56 locked runtime image metadata is missing")
+    if (image.get("status") != "passed" or command_exit != 0
+            or image.get("scope") != "j56-package-image-contract"
+            or image.get("image_test_passed") is not True
+            or image.get("user") != "65532:65532" or image.get("read_only") is not True
+            or image.get("network") != "none" or image.get("owned_resources_removed") is not True
+            or image.get("backend_semantics_verified") is not False
+            or image.get("formal_image_published") is not False
+            or image.get("grpc_code") != "Unimplemented"
+            or image.get("base") != lock.get("reference") or image.get("platform") != lock.get("platform")
+            or image.get("exit_code") not in (0, 143)
+            or type(image.get("attempts")) is not int or image.get("attempts", 0) < 1
+            or not isinstance(image.get("image_id"), str)
+            or not re.fullmatch(r"sha256:[0-9a-f]{64}", image.get("image_id", ""))):
+        raise ReportError("J56 runtime image evidence is missing its startup, identity, or cleanup proof")
+    java = image.get("java")
+    if (not isinstance(java, dict) or java.get("specification") != "21"
+            or java.get("runtime") not in {lock.get("javaRelease"), str(lock.get("javaRelease")) + "-LTS"}
+            or java.get("vendor") != lock.get("javaVendor")):
+        raise ReportError("J56 container JVM does not match the locked Java 21 image")
+    contract = image.get("security_contract")
+    if not isinstance(contract, dict):
+        raise ReportError("J56 container security contract is missing")
+    tmpfs = contract.get("tmpfs")
+    options = set(tmpfs.get("options", [])) if isinstance(tmpfs, dict) else set()
+    if (contract.get("read_only_root") is not True
+            or contract.get("memory_bytes") != 512 * 1024 * 1024
+            or contract.get("pids_limit") != 256 or contract.get("network") != "none"
+            or not isinstance(tmpfs, dict) or tmpfs.get("path") != "/tmp"
+            or not {"rw", "exec", "nosuid"}.issubset(options)
+            or not ({"size=64m", "size=67108864"} & options)
+            or contract.get("declared_volumes") != []
+            or contract.get("application_persistent_mounts") != []
+            or contract.get("secret_mount") != {
+                "destination": "/run/secrets/j56-test", "type": "bind",
+                "read_only": True, "synthetic_fixture_only": True}
+            or contract.get("probe_mount") != {
+                "destination": "/verify", "type": "bind", "read_only": True}
+            or image.get("tls_handshake_verified") is not False
+            or image.get("kubernetes_pvc_manifest") != "not-run"):
+        raise ReportError("J56 runtime image violates its read-only, resource, or no-volume contract")
+    return "passed"
+
+
+def _verify_j56_package(repo: Path, task: dict[str, object], run: dict[str, object],
+                        artifact_root: Path) -> None:
+    if (task.get("package_contract") != J56_PACKAGE_CONTRACT
+            or run.get("test_execution") != "not-run"
+            or run.get("reports") != [] or "test_counts" in run):
+        raise ReportError("J56 package-only report contract is missing or mislabeled")
+    commands = run.get("commands")
+    if not isinstance(commands, list) or any(not isinstance(entry, dict) for entry in commands):
+        raise ReportError("J56 package run has no command ledger")
+    before_report = J56_PACKAGE_COMMANDS - {"report-verify"}
+    names = [entry.get("name") for entry in commands]
+    if set(names) != before_report or len(names) != len(before_report):
+        raise ReportError("J56 package run command ledger is incomplete or duplicated")
+    image_commands = [entry for entry in commands if entry.get("name") == "runtime-image"]
+    if len(image_commands) != 1:
+        raise ReportError("J56 runtime image command must be recorded exactly once")
+    for entry in commands:
+        if entry.get("name") == "runtime-image":
+            if entry.get("exit_code") not in (0, 2):
+                raise ReportError("J56 runtime image command failed")
+        elif entry.get("exit_code") != 0:
+            raise ReportError("J56 package prerequisite command failed: " + str(entry.get("name")))
+
+    for directory in ("reproducible", "runtime", "packaged-runtime", "runtime-image"):
+        _reject_artifact_symlinks(artifact_root / directory)
+    build = _validate_j56_build(run, artifact_root)
+    try:
+        runtime = validate_j09_runtime(artifact_root, build)
+    except (ValueError, OSError, KeyError, TypeError) as error:
+        raise ReportError("J56 J09 runtime package evidence is invalid") from error
+    image = _read_json(artifact_root / "runtime-image/summary.json")
+    image_status = _validate_j56_image(repo, image, image_commands[0]["exit_code"])
+    run["package_evidence"] = {
+        "schema": "etcd-hbase-m5-j56-package-evidence/v1",
+        "scope": "J56.1a-package-only",
+        "status": image_status,
+        "test_execution": "not-run",
+        "build": {"phase": build["phase"], "checkout": build["checkout"],
+                  "source_tree": build["source_tree"], "artifact_only": True,
+                  "identical_jars": True, "jar_count": len(build["jars"])},
+        "runtime": runtime,
+        "image": image,
+        "j56_complete": False,
+        "unverified": [
+            "J56.2 startup order, readiness and authentication reachability",
+            "J56.3 drain, takeover and resource-release behavior",
+            "TLS handshake with deployment credentials",
+            "Kubernetes Secret/PVC manifests and cluster behavior",
+            "target-environment acceptance",
+        ],
+        "verified_at": _utc_now(),
+    }
+
+
+def _j56_package_input_evidence(repo: Path, package_root: Path,
+                                candidate_source: dict[str, object],
+                                consumer_task: str = "J56.2") -> dict[str, object]:
+    if consumer_task not in J56_RUNTIME_PACKAGE_TASKS:
+        raise ReportError("J56 package input is only valid for J56.2 and J56.3")
+    if package_root.is_symlink() or not package_root.is_dir():
+        raise ReportError(f"{consumer_task} J56 package artifact root is missing or unsafe")
+    for directory in ("reproducible", "runtime", "packaged-runtime", "runtime-image"):
+        _reject_artifact_symlinks(package_root / directory)
+    package_run_path = package_root / "run.json"
+    package_run = _read_json(package_run_path)
+    package_source = package_run.get("source")
+    if (package_run.get("task") != "J56" or package_run.get("scope") != "public"
+            or package_run.get("status") != "passed"
+            or package_run.get("test_execution") != "not-run"
+            or not isinstance(package_source, dict)
+            or package_source.get("working_tree_clean") is not True
+            or package_source.get("changed_files") != []):
+        raise ReportError(f"{consumer_task} requires a successful package-only J56 report from a clean candidate")
+    head = package_source.get("head")
+    tree = package_source.get("tree")
+    if (not isinstance(head, str) or not re.fullmatch(r"[0-9a-f]{40}", head)
+            or not isinstance(tree, str) or not re.fullmatch(r"[0-9a-f]{40}", tree)
+            or head != candidate_source.get("head") or tree != candidate_source.get("tree")
+            or candidate_source.get("working_tree_clean") is not True
+            or candidate_source.get("changed_files") != []):
+        raise ReportError(f"J56.1 package commit and tree must match the {consumer_task} candidate")
+    registry_path = repo / "testkit/cases/m5/J56.json"
+    registry_sha256 = hashlib.sha256(registry_path.read_bytes()).hexdigest()
+    if package_run.get("registry_sha256") != registry_sha256:
+        raise ReportError(f"J56.1 package report does not use the current package-only registry for {consumer_task}")
+    run_id = package_run.get("run_id")
+    if not isinstance(run_id, str) or not run_id:
+        raise ReportError(f"J56.1 package report has no run identity for {consumer_task}")
+
+    recorded_evidence = package_run.get("package_evidence")
+    verified_run = copy.deepcopy(package_run)
+    _verify_j56_package(repo, _load_task("J56", repo / "testkit/cases/m5"),
+                        verified_run, package_root)
+    verified_evidence = verified_run.get("package_evidence")
+    if not isinstance(recorded_evidence, dict) or not isinstance(verified_evidence, dict):
+        raise ReportError(f"J56.1 package report has no validated package evidence for {consumer_task}")
+    if (set(recorded_evidence) != set(verified_evidence)
+            or any(recorded_evidence.get(key) != value for key, value in verified_evidence.items()
+                   if key != "verified_at")):
+        raise ReportError(f"J56.1 package report contradicts its downloaded artifacts for {consumer_task}")
+
+    runtime_manifest_path = package_root / "runtime/runtime-dependencies.json"
+    runtime_manifest = _read_json(runtime_manifest_path)
+    if (runtime_manifest.get("source_checkout") != head
+            or runtime_manifest.get("source_tree") != tree):
+        raise ReportError(f"J56.1 runtime manifest does not match the {consumer_task} candidate")
+    project_modules = runtime_manifest.get("project_modules")
+    if (not isinstance(project_modules, list)
+            or set(project_modules) != MODULES or len(project_modules) != len(MODULES)):
+        raise ReportError(f"J56.1 runtime project module inventory is incomplete for {consumer_task}")
+
+    return {
+        "schema": (J56_2_PACKAGE_INPUT_SCHEMA if consumer_task == "J56.2"
+                   else J56_3_PACKAGE_INPUT_SCHEMA),
+        "task": "J56",
+        "run_id": run_id,
+        "source_head": head,
+        "source_tree": tree,
+        "registry_sha256": registry_sha256,
+        "package_run_sha256": hashlib.sha256(package_run_path.read_bytes()).hexdigest(),
+        "runtime_manifest_sha256": hashlib.sha256(runtime_manifest_path.read_bytes()).hexdigest(),
+        "runtime_directory": "runtime",
+        "project_modules": sorted(project_modules),
+        "verified_at": _utc_now(),
+    }
+
+
+def bind_j56_package(repo: Path, task_id: str, artifact_root: Path,
+                     package_root: Path) -> None:
+    if task_id not in J56_RUNTIME_PACKAGE_TASKS:
+        raise ReportError("J56 package source binding is only valid for J56.2 and J56.3")
+    run_file = artifact_root / "run.json"
+    run = _read_json(run_file)
+    if (run.get("schema") != RUN_SCHEMA or run.get("task") != task_id
+            or run.get("scope") != "public" or run.get("status") != "running"):
+        raise ReportError(f"J56 package source cannot bind to a non-running {task_id} report")
+    candidate_source = run.get("source")
+    if not isinstance(candidate_source, dict):
+        raise ReportError(f"{task_id} report has no source snapshot")
+    run["package_input"] = _j56_package_input_evidence(
+        repo, package_root, candidate_source, task_id)
+    _write_json(run_file, run)
+
+
+def _verify_j56_package_input(repo: Path, run: dict[str, object],
+                              package_root: Path | None, consumer_task: str) -> None:
+    if package_root is None:
+        raise ReportError(f"{consumer_task} report verification requires the downloaded J56 package root")
+    source = run.get("source")
+    if not isinstance(source, dict):
+        raise ReportError(f"{consumer_task} report has no source snapshot")
+    expected = _j56_package_input_evidence(repo, package_root, source, consumer_task)
+    recorded = run.get("package_input")
+    if not isinstance(recorded, dict) or set(recorded) != set(expected):
+        raise ReportError(f"{consumer_task} report is missing its J56 package source binding")
+    if any(recorded.get(key) != value for key, value in expected.items() if key != "verified_at"):
+        raise ReportError(f"{consumer_task} package source binding differs from the downloaded artifact")
+
+
+def _verify_j56_2_package_input(repo: Path, run: dict[str, object],
+                                package_root: Path | None) -> None:
+    _verify_j56_package_input(repo, run, package_root, "J56.2")
+
+
+def verify_reports(repo: Path, task_id: str, artifact_root: Path,
+                   package_root: Path | None = None) -> None:
     task = _load_task(task_id, repo / "testkit/cases/m5")
     run_file = artifact_root / "run.json"
     run = _read_json(run_file)
     if (run.get("schema") != RUN_SCHEMA or run.get("task") != task_id
             or run.get("scope") != "public" or run.get("status") != "running"):
-        raise ReportError("M5 test reports do not match a running task report")
+        raise ReportError("M5 evidence does not match a running task report")
+    if task_id == "J56":
+        _verify_j56_package(repo, task, run, artifact_root)
+        _write_json(run_file, run)
+        return
+    if task_id in J56_RUNTIME_PACKAGE_TASKS:
+        _verify_j56_package_input(repo, run, package_root, task_id)
     commands = run.get("commands")
     if not isinstance(commands, list):
         raise ReportError("M5 run has no verification command records")
@@ -1694,11 +2138,45 @@ def finalize_run(run_file: Path, exit_code: int) -> None:
     commands = run.get("commands")
     if not isinstance(commands, list):
         raise ReportError("M5 run command ledger is invalid")
+    task_id = _legal_task(run.get("task"))
     present = {entry.get("name") for entry in commands}
     failed = [entry.get("name") for entry in commands if entry.get("exit_code") != 0]
+    if task_id == "J56":
+        missing = sorted(J56_PACKAGE_COMMANDS - present)
+        names = [entry.get("name") for entry in commands]
+        duplicates = len(names) != len(set(names))
+        evidence = run.get("package_evidence")
+        evidence_status = evidence.get("status") if isinstance(evidence, dict) else None
+        image = evidence.get("image") if isinstance(evidence, dict) else None
+        image_unavailable = isinstance(image, dict) and image.get("status") == "unavailable"
+        unavailable = ["runtime-image"] if (image_unavailable and "runtime-image" in failed) else []
+        failed = [name for name in failed if name not in unavailable]
+        succeeded = (
+            exit_code == 0 and not failed and not missing and not duplicates
+            and evidence_status == "passed" and run.get("test_execution") == "not-run"
+            and not run.get("reports") and "test_counts" not in run
+        )
+        incomplete = (
+            exit_code == 2 and not failed and not missing and not duplicates
+            and unavailable == ["runtime-image"] and evidence_status == "incomplete"
+            and run.get("test_execution") == "not-run" and not run.get("reports")
+            and "test_counts" not in run
+        )
+        run["status"] = "passed" if succeeded else "incomplete" if incomplete else "failed"
+        run["process_exit_code"] = exit_code
+        run["missing_commands"] = missing
+        run["failed_commands"] = failed
+        run["unavailable_commands"] = unavailable
+        run["finished_at"] = _utc_now()
+        _write_json(run_file, run)
+        if exit_code == 0 and not succeeded:
+            raise ReportError("J56 package run cannot pass with missing or misleading evidence")
+        return
     required_commands = COMMANDS | ({"native-oracle"} if run.get("task") == "J52" else set())
     if run.get("task") == "J54":
         required_commands |= {"etcdctl-install", "etcdctl-version"}
+    if task_id in J56_RUNTIME_PACKAGE_TASKS:
+        required_commands |= J56_RUNTIME_PACKAGE_COMMANDS
     missing = sorted(required_commands - present)
     counts = run.get("test_counts")
     report_counts_valid = (
@@ -1714,6 +2192,8 @@ def finalize_run(run_file: Path, exit_code: int) -> None:
     succeeded = (
         exit_code == 0 and not failed and not missing and bool(run.get("reports"))
         and report_counts_valid
+        and (task_id not in J56_RUNTIME_PACKAGE_TASKS
+             or isinstance(run.get("package_input"), dict))
     )
     run["status"] = "passed" if succeeded else "failed"
     run["process_exit_code"] = exit_code
@@ -1734,11 +2214,13 @@ def main() -> int:
     group.add_argument("--maven-selectors")
     group.add_argument("--init-run", action="store_true")
     group.add_argument("--record-command", action="store_true")
+    group.add_argument("--bind-j56-package", action="store_true")
     group.add_argument("--verify-reports", action="store_true")
     group.add_argument("--finalize-run", action="store_true")
     parser.add_argument("--task")
     parser.add_argument("--scope")
     parser.add_argument("--artifact-root", type=Path)
+    parser.add_argument("--package-root", type=Path)
     parser.add_argument("--run-file", type=Path)
     parser.add_argument("--name")
     parser.add_argument("--exit-code", type=int)
@@ -1778,10 +2260,16 @@ def main() -> int:
             record_command(arguments.run_file, arguments.name, arguments.exit_code,
                            arguments.started_at, arguments.finished_at,
                            arguments.stdout, arguments.stderr)
+        elif arguments.bind_j56_package:
+            if not arguments.task or not arguments.artifact_root or not arguments.package_root:
+                raise ReportError("--bind-j56-package needs --task, --artifact-root, and --package-root")
+            bind_j56_package(REPO, _legal_task(arguments.task),
+                             arguments.artifact_root, arguments.package_root)
         elif arguments.verify_reports:
             if not arguments.task or not arguments.artifact_root:
                 raise ReportError("--verify-reports needs --task and --artifact-root")
-            verify_reports(REPO, _legal_task(arguments.task), arguments.artifact_root.resolve())
+            verify_reports(REPO, _legal_task(arguments.task), arguments.artifact_root.resolve(),
+                           arguments.package_root)
         elif arguments.finalize_run:
             if arguments.run_file is None or arguments.exit_code is None:
                 raise ReportError("--finalize-run needs --run-file and --exit-code")

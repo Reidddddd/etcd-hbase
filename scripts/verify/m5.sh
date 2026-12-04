@@ -9,9 +9,11 @@ cd "$ROOT"
 scope=''
 task=''
 artifact_request=''
+package_request=''
 seen_scope=false
 seen_task=false
 seen_artifact=false
+seen_package=false
 while (($#)); do
   case "$1" in
     --scope)
@@ -23,24 +25,59 @@ while (($#)); do
     --artifact-root)
       [[ "$seen_artifact" == false && $# -ge 2 ]] || { echo 'artifact root must be provided once' >&2; exit 2; }
       artifact_request="$2"; seen_artifact=true; shift 2 ;;
+    --j56-package-root)
+      [[ "$seen_package" == false && $# -ge 2 ]] || { echo 'J56 package root must be provided once' >&2; exit 2; }
+      package_request="$2"; seen_package=true; shift 2 ;;
     --help)
       cat <<'USAGE'
-用法：scripts/verify/m5.sh --scope public --task J50|J51|J52|J53|J54|J55 --artifact-root .artifacts/m5/<fresh-run-id>
+用法：scripts/verify/m5.sh --scope public --task J50|J51|J52|J53|J54|J55|J56|J56.2|J56.3 --artifact-root .artifacts/m5/<fresh-run-id> [--j56-package-root .artifacts/m5/<same-run-j56-package>]
 USAGE
       exit 0 ;;
     *) echo "unknown M5 verification option: $1" >&2; exit 2 ;;
   esac
 done
 
-if [[ "$scope" != public || ( "$task" != J50 && "$task" != J51 && "$task" != J52 && "$task" != J53 && "$task" != J54 && "$task" != J55 ) || "$seen_scope" != true || \
+if [[ "$scope" != public || ( "$task" != J50 && "$task" != J51 && "$task" != J52 && "$task" != J53 && "$task" != J54 && "$task" != J55 && "$task" != J56 && "$task" != J56.2 && "$task" != J56.3 ) || "$seen_scope" != true || \
       "$seen_task" != true || "$seen_artifact" != true ]]; then
-  echo 'M5 public verification requires --scope public, --task J50, J51, J52, J53, J54 or J55, and --artifact-root' >&2
+  echo 'M5 public verification requires a supported task, --scope public, and --artifact-root' >&2
+  exit 2
+fi
+if [[ ( ( "$task" == J56.2 || "$task" == J56.3 ) && "$seen_package" != true ) || \
+      ( ( "$task" != J56.2 && "$task" != J56.3 ) && "$seen_package" == true ) ]]; then
+  echo '--j56-package-root is required only for J56.2 and J56.3' >&2
   exit 2
 fi
 
 python3 scripts/verify/m5-report.py --validate-task "$task"
 : "${ETCD_HBASE_JDK21_HOME:?Set ETCD_HBASE_JDK21_HOME to the pinned Temurin JDK 21 home.}"
 "$ETCD_HBASE_JDK21_HOME/bin/java" -version
+
+package_root=''
+if [[ "$task" == J56.2 || "$task" == J56.3 ]]; then
+  package_root="$(python3 - "$ROOT" "$package_request" <<'PY'
+from pathlib import Path
+import os
+import sys
+
+repository = Path(sys.argv[1]).resolve()
+requested = Path(sys.argv[2])
+candidate = Path(os.path.abspath(requested if requested.is_absolute() else repository / requested))
+allowed = repository / ".artifacts" / "m5"
+try:
+    relative = candidate.relative_to(allowed)
+except ValueError as error:
+    raise SystemExit("J56 package root must be under .artifacts/m5") from error
+if not relative.parts or not candidate.is_dir():
+    raise SystemExit("J56 package root must be an existing artifact directory")
+current = repository
+for component in (".artifacts", "m5", *relative.parts):
+    current = current / component
+    if current.is_symlink():
+        raise SystemExit("J56 package path must not traverse a symbolic link")
+print(candidate)
+PY
+)"
+fi
 
 artifact_root="$(python3 - "$ROOT" "$artifact_request" <<'PY'
 from pathlib import Path
@@ -111,6 +148,42 @@ run_logged registry-check registry-check.log registry-check.stderr \
   python3 scripts/verify/m5-report.py --validate-registry
 run_logged report-tests report-tests.log report-tests.stderr \
   python3 scripts/verify/test_m5_report.py
+if [[ "$task" == J56.2 || "$task" == J56.3 ]]; then
+  run_logged j56-package-source j56-package-source.log j56-package-source.stderr \
+    python3 scripts/verify/m5-report.py --bind-j56-package --task "$task" \
+      --artifact-root "$artifact_root" --package-root "$package_root"
+fi
+if [[ "$task" == J56 ]]; then
+  run_logged package-build package-build.log package-build.stderr \
+    python3 scripts/verify/maven-reproducible-build.py --phase install --artifact-only \
+      --output "$artifact_root/reproducible"
+  run_logged package-stage package-stage.log package-stage.stderr \
+    python3 scripts/verify/package-runtime.py --verification "$artifact_root/reproducible/summary.json" \
+      --output "$artifact_root/runtime"
+  run_logged packaged-runtime packaged-runtime.log packaged-runtime.stderr \
+    python3 scripts/verify/packaged-runtime.py --runtime "$artifact_root/runtime" \
+      --output "$artifact_root/packaged-runtime"
+  image_exit=0
+  if run_logged runtime-image runtime-image.log runtime-image.stderr \
+      python3 scripts/verify/runtime-image.py --runtime "$artifact_root/runtime" \
+        --output "$artifact_root/runtime-image" --j56-package-contract; then
+    image_exit=0
+  else
+    image_exit=$?
+    if (( image_exit != 2 )); then
+      exit "$image_exit"
+    fi
+  fi
+  run_logged report-verify report-validation.log report-validation.stderr \
+    python3 scripts/verify/m5-report.py --verify-reports --task "$task" --artifact-root "$artifact_root"
+  git diff --check HEAD
+  if (( image_exit == 2 )); then
+    echo "M5 $task package-only verification incomplete: Docker image check unavailable" >&2
+    exit 2
+  fi
+  echo "M5 $task package-only verification passed: $artifact_root"
+  exit 0
+fi
 selectors="$(python3 scripts/verify/m5-report.py --maven-selectors "$task")"
 IFS=$'\t' read -r surefire_selector failsafe_selector <<< "$selectors"
 [[ -n "$surefire_selector" ]] || {
@@ -143,6 +216,13 @@ elif [[ "$task" == J52 ]]; then
       "-Dit.test=$failsafe_selector" -Dfailsafe.failIfNoSpecifiedTests=false
   run_logged native-oracle native-oracle.jsonl native-oracle.stderr \
     scripts/dev/go-m0.sh test -json -count=1 -run '^TestM5CompactPinnedNativeBoundaries$' ./internal/scenario
+elif [[ "$task" == J56.2 || "$task" == J56.3 ]]; then
+  [[ -n "$failsafe_selector" ]] || { echo "$task packaged runtime selector is missing" >&2; exit 2; }
+  run_logged maven-verify maven.log maven.stderr \
+    env ETCD_HBASE_J56_RUNTIME_DIR="$package_root/runtime" \
+      scripts/dev/mvn21.sh -B -ntp -pl server -am clean verify -Pm5-j56.2-public \
+        "-Dtest=$surefire_selector" -Dsurefire.failIfNoSpecifiedTests=false \
+        "-Dit.test=$failsafe_selector" -Dfailsafe.failIfNoSpecifiedTests=false
 
 else
   [[ -n "$failsafe_selector" ]] || { echo "$task integration selector is missing" >&2; exit 2; }
@@ -152,8 +232,14 @@ else
       "-Dtest=$surefire_selector" -Dsurefire.failIfNoSpecifiedTests=false \
       "-Dit.test=$failsafe_selector" -Dfailsafe.failIfNoSpecifiedTests=false
 fi
-run_logged report-verify report-validation.log report-validation.stderr \
-  python3 scripts/verify/m5-report.py --verify-reports --task "$task" --artifact-root "$artifact_root"
+if [[ "$task" == J56.2 || "$task" == J56.3 ]]; then
+  run_logged report-verify report-validation.log report-validation.stderr \
+    python3 scripts/verify/m5-report.py --verify-reports --task "$task" \
+      --artifact-root "$artifact_root" --package-root "$package_root"
+else
+  run_logged report-verify report-validation.log report-validation.stderr \
+    python3 scripts/verify/m5-report.py --verify-reports --task "$task" --artifact-root "$artifact_root"
+fi
 
 git diff --check HEAD
 echo "M5 $task public verification passed: $artifact_root"

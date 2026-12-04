@@ -32,6 +32,7 @@ import io.etcdhbase.admin.config.InitializationConfigurationLoader;
 import io.etcdhbase.core.bytes.ByteKey;
 import io.etcdhbase.core.commit.CommitState;
 import io.etcdhbase.core.commit.SystemRecordType;
+import io.etcdhbase.core.membership.MemberDirectoryLifecycle;
 import io.etcdhbase.core.request.RequestScope;
 import io.etcdhbase.grpc.EtcdAuthTokenMetadata;
 import io.etcdhbase.hbase.identity.HBaseAuthenticators;
@@ -39,8 +40,10 @@ import io.etcdhbase.hbase.identity.HBaseBackendIdentityProvider;
 import io.etcdhbase.hbase.identity.KerberosUserContext;
 import io.etcdhbase.hbase.probe.TemporaryHBaseClusterProcess;
 import io.etcdhbase.hbase.storage.AuthControlBinding;
+import io.etcdhbase.hbase.storage.HBaseDeploymentBindingStore;
 import io.etcdhbase.hbase.storage.HBaseAuthControlInitializer;
 import io.etcdhbase.hbase.storage.HBaseCommitControlStore;
+import io.etcdhbase.hbase.storage.HBaseMemberDirectoryStore;
 import io.etcdhbase.hbase.storage.HBaseSystemRecordStore;
 import io.etcdhbase.server.config.M3RuntimeConfiguration;
 import io.etcdhbase.server.config.M3RuntimeConfiguration.OwnerPeer;
@@ -68,6 +71,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermission;
 import java.security.SecureRandom;
+import java.time.Clock;
 import java.time.Duration;
 import java.util.Arrays;
 import java.util.EnumSet;
@@ -76,6 +80,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.hadoop.conf.Configuration;
@@ -194,7 +199,23 @@ class M5AuthenticateGatewayProcessIT {
     exerciseAuthenticatedRuntimes(Scenario.COMPACT_ACL);
   }
 
-  private enum Scenario { BASELINE, RANGE_ACL, WATCH_ACL, KEEP_ALIVE_ACL, COMPACT_REJECTION, COMPACT_ACL }
+  @Test
+  void authenticatesDuringRecoveryAndGatesDataUntilReady() throws Exception {
+    exerciseAuthenticatedRuntimes(Scenario.STARTUP_READINESS);
+  }
+
+  @Test
+  void sigtermCompletesShutdownHookAfterWithdrawingTheConfiguredMemberAdvertisement() throws Exception {
+    org.junit.jupiter.api.Assumptions.assumeFalse(
+        System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT).startsWith("windows"),
+        "the package shutdown check sends POSIX SIGTERM");
+    exerciseAuthenticatedRuntimes(Scenario.SIGTERM_SHUTDOWN);
+  }
+
+  private enum Scenario {
+    BASELINE, RANGE_ACL, WATCH_ACL, KEEP_ALIVE_ACL, COMPACT_REJECTION, COMPACT_ACL,
+    STARTUP_READINESS, SIGTERM_SHUTDOWN
+  }
 
   private void exerciseAuthenticatedRuntimes(Scenario scenario) throws Exception {
     boolean publicTestLease = scenario == Scenario.WATCH_ACL || scenario == Scenario.KEEP_ALIVE_ACL;
@@ -253,6 +274,9 @@ class M5AuthenticateGatewayProcessIT {
           new OwnerPeer(OWNER_C, "127.0.0.1", ownerCPort, OWNER_C));
       Path activationA = writeActivation(repositoryRoot, OWNER_A, "51", ownerAPort,
           ownerACertificate, trustedPeers, peers, publicTestLease, ownerLeaseMs, heartbeatMs);
+      if (scenario == Scenario.SIGTERM_SHUTDOWN) {
+        activationA = enableMemberAdvertisement(activationA, OWNER_A, apiPortA);
+      }
       Path activationB = writeActivation(repositoryRoot, OWNER_B, "52", ownerBPort,
           ownerBCertificate, trustedPeers, peers, publicTestLease, ownerLeaseMs, heartbeatMs);
       Path activationC = writeActivation(repositoryRoot, OWNER_C, "53", ownerCPort,
@@ -266,8 +290,33 @@ class M5AuthenticateGatewayProcessIT {
             "the unique test table group must have no owner before A starts");
       }
       try {
+        if (scenario == Scenario.SIGTERM_SHUTDOWN) {
+          processA = startPackagedRuntimeMain(apiServerFile, activationA, hbaseSite,
+              krb5Configuration, "runtime-sigterm.log", apiPortA, j56PackageRuntimeDirectory());
+          try (var ownerControl = openOwnerControl(hbase, plan, adminPrincipal, adminKeytab)) {
+            assertEquals(List.of(1701L), ownerControl.memberIds(TABLE_GROUP),
+                "the packaged runtime must publish its configured member before readiness");
+          }
+          processA.close();
+          try (var ownerControl = openOwnerControl(hbase, plan, adminPrincipal, adminKeytab)) {
+            ExecutionException unavailable = assertThrows(ExecutionException.class,
+                () -> ownerControl.memberIds(TABLE_GROUP));
+            assertTrue(unavailable.getCause() instanceof MemberDirectoryLifecycle.DirectoryFailure,
+                "the withdrawn member directory must fail closed after SIGTERM");
+            assertEquals(MemberDirectoryLifecycle.Reason.UNAVAILABLE,
+                ((MemberDirectoryLifecycle.DirectoryFailure) unavailable.getCause()).reason());
+          }
+          return;
+        }
+        Path packagedRuntime = scenario == Scenario.STARTUP_READINESS
+            ? j56PackageRuntimeDirectory() : null;
         processA = startRuntime(apiServerFile, activationA, hbaseSite, krb5Configuration,
-            "runtime-a.log", apiPortA, publicTestLease);
+            "runtime-a.log", apiPortA, publicTestLease, packagedRuntime,
+            scenario == Scenario.STARTUP_READINESS);
+        if (scenario == Scenario.STARTUP_READINESS) {
+          verifyStartupReadiness(processA, apiCertificate.certificate(), realm);
+          return;
+        }
         // Startup can upgrade the table capability; reopen the reader to observe it.
         try (var ownerControl = openOwnerControl(hbase, plan, adminPrincipal, adminKeytab)) {
           CommitState ownerAfterAStarts = ownerControl.read();
@@ -1164,26 +1213,179 @@ class M5AuthenticateGatewayProcessIT {
     return output;
   }
 
+  private Path enableMemberAdvertisement(Path activationFile, String instanceId, int clientPort)
+      throws Exception {
+    ObjectMapper mapper = new ObjectMapper();
+    ObjectNode tree = (ObjectNode) mapper.readTree(Files.readAllBytes(activationFile));
+    ObjectNode advertisement = tree.putArray("member_advertisements").addObject();
+    advertisement.put("table_group_id", TABLE_GROUP)
+        .put("member_id", "1701")
+        .put("incarnation", 1)
+        .put("instance_id", instanceId)
+        .put("binding_ttl_ms", 60_000);
+    advertisement.putArray("client_urls").add("https://" + API_ID + ":" + clientPort);
+    advertisement.putArray("permissions").add("read").add("write");
+    Files.write(activationFile, mapper.writeValueAsBytes(tree));
+    try (var input = Files.newInputStream(activationFile)) {
+      new io.etcdhbase.server.config.M3RuntimeConfigurationLoader().load(input);
+    }
+    return activationFile;
+  }
+
   private ProcessNode startRuntime(Path runtime, Path activation, Path hbaseSite,
       Path krb5Configuration, String logName, int expectedPort, boolean publicTestLease) throws Exception {
+    return startRuntime(runtime, activation, hbaseSite, krb5Configuration, logName,
+        expectedPort, publicTestLease, null, false);
+  }
+
+  private ProcessNode startRuntime(Path runtime, Path activation, Path hbaseSite,
+      Path krb5Configuration, String logName, int expectedPort, boolean publicTestLease,
+      Path packagedRuntime, boolean holdAtAuthenticationReady) throws Exception {
+    if (holdAtAuthenticationReady && packagedRuntime == null) {
+      throw new IllegalArgumentException("J56.2 startup test requires the J56.1 runtime package");
+    }
     Path log = temporary.resolve(logName);
+    String classpath = packagedRuntime == null
+        ? System.getProperty("java.class.path") : packagedRuntimeClasspath(packagedRuntime);
     var command = new java.util.ArrayList<>(List.of(
         Path.of(System.getProperty("java.home"), "bin", "java").toString(),
         "-Djava.security.krb5.conf=" + krb5Configuration,
-        "-cp", System.getProperty("java.class.path"),
+        "-cp", classpath,
         M5AuthenticateGatewayRuntimeProcess.class.getName(), runtime.toString(),
         activation.toString(), hbaseSite.toString(), krb5Configuration.toString()));
     if (publicTestLease) command.add("PUBLIC_TEST");
+    if (holdAtAuthenticationReady) command.add("HOLD_AUTH_READY");
     var process = new ProcessBuilder(command)
         .directory(WireProcesses.repositoryRoot().toFile())
         .redirectErrorStream(true).redirectOutput(log.toFile()).start();
-    ProcessNode node = new ProcessNode(process, log, expectedPort);
+    ProcessNode node = new ProcessNode(process, log, expectedPort, holdAtAuthenticationReady, false);
     try {
-      node.awaitReady();
+      if (holdAtAuthenticationReady) node.awaitAuthenticationReady();
+      else node.awaitReady();
       return node;
     } catch (Exception | Error failure) {
       node.terminateAfterStartupFailure();
       throw failure;
+    }
+  }
+
+  private ProcessNode startPackagedRuntimeMain(Path runtime, Path activation, Path hbaseSite,
+      Path krb5Configuration, String logName, int expectedPort, Path packagedRuntime)
+      throws Exception {
+    Path log = temporary.resolve(logName);
+    String classpath = packagedRuntimeClasspath(packagedRuntime);
+    var command = List.of(
+        Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+        "-Djava.security.krb5.conf=" + krb5Configuration,
+        "-cp", classpath,
+        M5RuntimeShutdownProcess.class.getName(), runtime.toString(), activation.toString(),
+        hbaseSite.toString(), krb5Configuration.toString());
+    var process = new ProcessBuilder(command)
+        .directory(WireProcesses.repositoryRoot().toFile())
+        .redirectErrorStream(true).redirectOutput(log.toFile()).start();
+    ProcessNode node = new ProcessNode(process, log, expectedPort, false, true);
+    try {
+      node.awaitRuntimeServerReady();
+      return node;
+    } catch (Exception | Error failure) {
+      node.terminateAfterStartupFailure();
+      throw failure;
+    }
+  }
+
+  private Path j56PackageRuntimeDirectory() {
+    String configured = System.getenv("ETCD_HBASE_J56_RUNTIME_DIR");
+    if (configured == null || configured.isBlank()) {
+      throw new IllegalStateException("ETCD_HBASE_J56_RUNTIME_DIR must name the J56.1 runtime package");
+    }
+    return Path.of(configured);
+  }
+
+  private String packagedRuntimeClasspath(Path packagedRuntime) throws Exception {
+    Path runtime = packagedRuntime.toRealPath();
+    Path library = runtime.resolve("lib");
+    if (Files.isSymbolicLink(packagedRuntime) || Files.isSymbolicLink(runtime.resolve("lib"))
+        || !Files.isDirectory(library)) {
+      throw new IllegalStateException("J56 runtime library directory is missing or unsafe");
+    }
+    library = library.toRealPath();
+    ObjectMapper mapper = new ObjectMapper();
+    ObjectNode manifest = (ObjectNode) mapper.readTree(
+        Files.readAllBytes(runtime.resolve("runtime-dependencies.json")));
+    var classpathOrder = manifest.path("classpath_order");
+    var declaredModules = manifest.path("project_modules");
+    if (!classpathOrder.isArray() || !declaredModules.isArray()) {
+      throw new IllegalStateException("J56.1 runtime manifest is incomplete");
+    }
+    Set<String> projectModules = new java.util.HashSet<>();
+    declaredModules.forEach(module -> projectModules.add(module.asText()));
+    Set<String> expectedModules = Set.of("protocol", "spi", "core", "hbase", "grpc", "admin", "server");
+    if (!projectModules.equals(expectedModules)) {
+      throw new IllegalStateException("J56.1 runtime project module inventory differs");
+    }
+
+    Path processClasses = Path.of(M5AuthenticateGatewayRuntimeProcess.class
+        .getProtectionDomain().getCodeSource().getLocation().toURI()).toRealPath();
+    List<String> entries = new java.util.ArrayList<>();
+    Set<String> packagedJars = new java.util.HashSet<>();
+    for (var entry : classpathOrder) {
+      String file = entry.path("file").asText();
+      if (file.isBlank() || !file.endsWith(".jar") || file.contains("/") || file.contains("\\")
+          || !packagedJars.add(file)) {
+        throw new IllegalStateException("J56.1 runtime contains an invalid classpath entry");
+      }
+      Path packagedJar = library.resolve(file);
+      if (Files.isSymbolicLink(packagedJar) || !Files.isRegularFile(packagedJar)) {
+        throw new IllegalStateException("J56.1 runtime classpath JAR is missing or unsafe");
+      }
+      Path resolvedJar = packagedJar.toRealPath();
+      if (!resolvedJar.startsWith(library)) {
+        throw new IllegalStateException("J56.1 runtime classpath JAR escapes its package");
+      }
+      entries.add(resolvedJar.toString());
+    }
+    if (packagedJars.isEmpty() || !processClasses.endsWith(Path.of("target", "test-classes"))) {
+      throw new IllegalStateException("J56.1 package or J56.2 test harness classpath is incomplete");
+    }
+    // Keep test harness classes after the package so they cannot shadow its production JARs.
+    entries.add(processClasses.toString());
+    return String.join(System.getProperty("path.separator"), entries);
+  }
+
+  private void verifyStartupReadiness(ProcessNode process, Path apiCertificate, String realm)
+      throws Exception {
+    ManagedChannel channel = tlsChannel(process.port(), apiCertificate);
+    try {
+      String token = AuthGrpc.newBlockingStub(channel).withDeadlineAfter(60, TimeUnit.SECONDS)
+          .authenticate(Rpc.AuthenticateRequest.newBuilder()
+              .setName("alice@" + realm)
+              .setPassword(fixturePassword())
+              .build())
+          .getToken();
+      assertEquals(43, token.length(), "Authenticate must return only an opaque token");
+
+      KVGrpc.KVBlockingStub kv = authenticatedKv(channel, token);
+      StatusRuntimeException recovering = assertThrows(StatusRuntimeException.class,
+          () -> kv.withDeadlineAfter(60, TimeUnit.SECONDS)
+              .range(Rpc.RangeRequest.newBuilder()
+                  .setKey(ByteString.copyFromUtf8("j56-startup-readiness"))
+                  .build()));
+      assertEquals(Status.Code.UNAVAILABLE, recovering.getStatus().getCode());
+      assertTrue(recovering.getStatus().getDescription().contains("RECOVERING"),
+          "data RPC should expose the table-group recovery reason");
+
+      process.releaseStartup();
+      process.awaitReady();
+      ByteString key = ByteString.copyFromUtf8("j56-startup-readiness");
+      ByteString value = ByteString.copyFromUtf8("ready");
+      kv.withDeadlineAfter(60, TimeUnit.SECONDS)
+          .put(Rpc.PutRequest.newBuilder().setKey(key).setValue(value).build());
+      var readBack = kv.withDeadlineAfter(60, TimeUnit.SECONDS)
+          .range(Rpc.RangeRequest.newBuilder().setKey(key).build());
+      assertEquals(1, readBack.getKvsCount());
+      assertEquals(value, readBack.getKvs(0).getValue());
+    } finally {
+      closeChannel(channel);
     }
   }
 
@@ -1350,6 +1552,16 @@ class M5AuthenticateGatewayProcessIT {
       }
     }
 
+    List<Long> memberIds(String tableGroup) throws Exception {
+      var directory = new MemberDirectoryLifecycle(
+          new HBaseMemberDirectoryStore(records), new HBaseDeploymentBindingStore(records),
+          Clock.systemUTC());
+      try (var scope = RequestScope.withTimeout(Duration.ofSeconds(30))) {
+        return directory.read(tableGroup, scope).get(30, TimeUnit.SECONDS).members().stream()
+            .map(MemberDirectoryLifecycle.Member::memberId).toList();
+      }
+    }
+
     @Override
     public void close() {
       provider.close();
@@ -1360,28 +1572,68 @@ class M5AuthenticateGatewayProcessIT {
     private final Process process;
     private final Path log;
     private final int expectedPort;
+    private final boolean holdsAuthenticationReady;
+    private final boolean usesProductionShutdownHook;
     private boolean closed;
+    private boolean startupReleased;
 
-    private ProcessNode(Process process, Path log, int expectedPort) {
+    private ProcessNode(Process process, Path log, int expectedPort,
+        boolean holdsAuthenticationReady, boolean usesProductionShutdownHook) {
       this.process = process;
       this.log = log;
       this.expectedPort = expectedPort;
+      this.holdsAuthenticationReady = holdsAuthenticationReady;
+      this.usesProductionShutdownHook = usesProductionShutdownHook;
     }
 
     long pid() { return process.pid(); }
     int port() { return expectedPort; }
 
     private void awaitReady() throws Exception {
+      awaitMarker("M5_GATEWAY_READY\t" + expectedPort,
+          "M5 runtime did not become ready");
+    }
+
+    private void awaitAuthenticationReady() throws Exception {
+      if (!holdsAuthenticationReady) {
+        throw new IllegalStateException("runtime process is not paused at authentication readiness");
+      }
+      awaitMarker("M5_GATEWAY_AUTH_READY\t" + expectedPort + "\tRECOVERING\tRECOVERING",
+          "M5 runtime did not reach authentication readiness during recovery");
+    }
+
+    private void awaitRuntimeServerReady() throws Exception {
+      if (!usesProductionShutdownHook) {
+        throw new IllegalStateException("runtime process does not use the production shutdown hook");
+      }
+      awaitMarker("listeners=1 data_readiness=READY",
+          "packaged RuntimeServer main did not become ready");
+    }
+
+    private void awaitMarker(String marker, String timeoutMessage) throws Exception {
       long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(120);
       while (System.nanoTime() < deadline) {
-        if (Files.isRegularFile(log)
-            && Files.readString(log).contains("M5_GATEWAY_READY\t" + expectedPort)) return;
+        if (Files.isRegularFile(log) && Files.readString(log).contains(marker)) return;
         if (!process.isAlive()) {
           throw new AssertionError("M5 runtime exited before readiness; log:\n" + readLog());
         }
         Thread.sleep(100);
       }
-      throw new AssertionError("M5 runtime did not become ready; log:\n" + readLog());
+      throw new AssertionError(timeoutMessage + "; log:\n" + readLog());
+    }
+
+    private void releaseStartup() throws IOException {
+      if (!holdsAuthenticationReady) {
+        throw new IllegalStateException("runtime process is not paused at authentication readiness");
+      }
+      if (startupReleased) return;
+      if (!process.isAlive()) {
+        throw new IllegalStateException("runtime process exited before startup was released; log:\n"
+            + readLog());
+      }
+      process.getOutputStream().write("RELEASE\n".getBytes(StandardCharsets.UTF_8));
+      process.getOutputStream().flush();
+      startupReleased = true;
     }
 
     private void terminateAfterStartupFailure() throws InterruptedException {
@@ -1395,8 +1647,35 @@ class M5AuthenticateGatewayProcessIT {
       if (closed) return;
       closed = true;
       if (!process.isAlive()) {
+        if (usesProductionShutdownHook) {
+          assertTrue(readLog().contains(RuntimeServer.SHUTDOWN_COMPLETE_MARKER),
+              "packaged RuntimeServer did not complete its shutdown hook; log:\n" + readLog());
+          return;
+        }
         assertEquals(0, process.exitValue(), "M5 runtime exited unexpectedly; log:\n" + readLog());
         return;
+      }
+      if (usesProductionShutdownHook) {
+        process.destroy();
+        if (!process.waitFor(120, TimeUnit.SECONDS)) {
+          process.descendants().forEach(ProcessHandle::destroyForcibly);
+          process.destroyForcibly();
+          process.waitFor(10, TimeUnit.SECONDS);
+          throw new AssertionError("packaged RuntimeServer did not exit after SIGTERM; log:\n" + readLog());
+        }
+        String output = readLog();
+        assertTrue(output.contains(RuntimeServer.SHUTDOWN_COMPLETE_MARKER),
+            "shutdown hook did not report successful RuntimeServer.close; log:\n" + output);
+        return;
+      }
+      if (holdsAuthenticationReady && !startupReleased) {
+        try {
+          releaseStartup();
+          awaitReady();
+        } catch (Exception | Error startupFailure) {
+          terminateAfterStartupFailure();
+          throw startupFailure;
+        }
       }
       process.getOutputStream().write("STOP\n".getBytes(StandardCharsets.UTF_8));
       process.getOutputStream().flush();
