@@ -79,8 +79,8 @@ public final class HBaseSystemTableImporter {
         || !source.tableGroupId().equals(target.tableGroupId())) {
       throw new IllegalArgumentException("system table mapping differs from its HBase bindings");
     }
-    if (!mapping.retainedRecordTypes().equals(
-        GenerationRebuildPlan.SystemTableMapping.RETAINED_RECORD_TYPES)) {
+    if (!GenerationRebuildPlan.SystemTableMapping.isSupportedRetainedRecordPolicy(
+        mapping.retainedRecordTypes())) {
       throw new IllegalArgumentException("system import policy differs from its versioned contract");
     }
     source.validate(sourceDescriptor);
@@ -220,6 +220,19 @@ public final class HBaseSystemTableImporter {
       GenerationRebuildPlan plan, SystemTableBinding source, SystemTableBinding target,
       TableDescriptor sourceDescriptor, TableDescriptor targetDescriptor,
       HBaseStorageTableImporter.Limits limits, List<SystemRecordType> proofTypes) throws IOException {
+    return verifyImportedTable(connection, plan, source, target, sourceDescriptor,
+        targetDescriptor, limits, proofTypes, Optional.empty());
+  }
+
+  /**
+   * Reconstructs a restore proof while allowing only the exact control baseline derived from its
+   * verified source cut. That row is runtime metadata and remains outside the immutable root.
+   */
+  public static RestoreRoot.SystemTableProof verifyImportedTable(AsyncConnection connection,
+      GenerationRebuildPlan plan, SystemTableBinding source, SystemTableBinding target,
+      TableDescriptor sourceDescriptor, TableDescriptor targetDescriptor,
+      HBaseStorageTableImporter.Limits limits, List<SystemRecordType> proofTypes,
+      Optional<ByteKey> expectedRestoreControlState) throws IOException {
     Objects.requireNonNull(connection, "connection");
     Objects.requireNonNull(plan, "plan");
     Objects.requireNonNull(limits, "limits");
@@ -231,7 +244,8 @@ public final class HBaseSystemTableImporter {
     GenerationRebuildPlan.SystemTableMapping mapping = plan.systemTableMapping();
     validateMapping(mapping, source, target, sourceDescriptor, targetDescriptor);
     validateSourceIdentity(connection, source, plan.source().clusterId(), limits.operationTimeout());
-    return proveImportedTable(connection, mapping, source, target, plan, limits, types);
+    return proveImportedTable(connection, mapping, source, target, plan, limits, types,
+        Objects.requireNonNull(expectedRestoreControlState, "expectedRestoreControlState"));
   }
 
   private static RestoreRoot.SystemTableProof proveImportedTable(AsyncConnection connection,
@@ -239,18 +253,29 @@ public final class HBaseSystemTableImporter {
       SystemTableBinding target, GenerationRebuildPlan plan,
       HBaseStorageTableImporter.Limits limits) throws IOException {
     return proveImportedTable(connection, mapping, source, target, plan, limits,
-        List.of(SystemRecordType.values()));
+        List.of(SystemRecordType.values()), Optional.empty());
   }
 
   private static RestoreRoot.SystemTableProof proveImportedTable(AsyncConnection connection,
       GenerationRebuildPlan.SystemTableMapping mapping, SystemTableBinding source,
       SystemTableBinding target, GenerationRebuildPlan plan,
       HBaseStorageTableImporter.Limits limits, List<SystemRecordType> proofTypes) throws IOException {
+    return proveImportedTable(connection, mapping, source, target, plan, limits, proofTypes,
+        Optional.empty());
+  }
+
+  private static RestoreRoot.SystemTableProof proveImportedTable(AsyncConnection connection,
+      GenerationRebuildPlan.SystemTableMapping mapping, SystemTableBinding source,
+      SystemTableBinding target, GenerationRebuildPlan plan,
+      HBaseStorageTableImporter.Limits limits, List<SystemRecordType> proofTypes,
+      Optional<ByteKey> expectedRestoreControlState) throws IOException {
     Set<SystemRecordType> domain = EnumSet.copyOf(proofTypes);
+    Objects.requireNonNull(expectedRestoreControlState, "expectedRestoreControlState");
     var sourcePhysical = new PhysicalEvidence();
     var targetPhysical = new PhysicalEvidence();
     Map<SystemRecordType, TypeEvidence> sourceTypes = typeEvidence();
     Map<SystemRecordType, TypeEvidence> targetTypes = typeEvidence();
+    boolean[] restoreControlObserved = {false};
     AsyncTable<?> sourceTable = table(connection, source.table(), limits.operationTimeout());
     AsyncTable<?> targetTable = table(connection, target.table(), limits.operationTimeout());
 
@@ -269,6 +294,17 @@ public final class HBaseSystemTableImporter {
       if (!domain.contains(decoded.type())) {
         throw new IllegalStateException("target system record is outside the restore-root domain: "
             + decoded.type());
+      }
+      if (decoded.type() == SystemRecordType.CONTROL) {
+        boolean expectedControl = expectedRestoreControlState
+            .filter(decoded.value().orElseThrow()::equals).isPresent();
+        if (expectedRestoreControlState.isEmpty() || restoreControlObserved[0]
+            || !Arrays.equals(row.key(), target.controlRow()) || !expectedControl) {
+          throw new IllegalArgumentException(
+              "target CONTROL row differs from the expected restore baseline");
+        }
+        restoreControlObserved[0] = true;
+        return;
       }
       if (!mapping.retainedRecordTypes().contains(decoded.type())) {
         throw new IllegalArgumentException("excluded system record reached the rebuild target");
@@ -498,7 +534,8 @@ public final class HBaseSystemTableImporter {
     }
   }
 
-  private static long decodeClusterId(ByteKey encoded) {
+  /** Decodes the retained table-group identity value embedded in a J57 logical artifact. */
+  public static long decodeClusterId(ByteKey encoded) {
     byte[] bytes = encoded.bytes();
     if (bytes.length != 1 + Long.BYTES || Byte.toUnsignedInt(bytes[0]) != 1) {
       throw new IllegalArgumentException("invalid table-group cluster identity record");
