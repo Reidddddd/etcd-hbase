@@ -74,6 +74,7 @@ public final class HBaseBackendIdentityProvider
   private final Map<String, Attempt> contexts = new HashMap<>();
   private final LinkedHashMap<String, AuthorizedBackendIdentity> retiredIdentities =
       new LinkedHashMap<>();
+  private CompletableFuture<Void> contextsDrained = CompletableFuture.completedFuture(null);
   private final ThreadPoolExecutor workers;
   private final ThreadPoolExecutor completions;
   private final ThreadPoolExecutor notifications;
@@ -174,6 +175,17 @@ public final class HBaseBackendIdentityProvider
   }
 
   @Override
+  public CompletionStage<Void> drained() {
+    CompletableFuture<Void> contextDrain;
+    CompletableFuture<Void> accessCheckDrain;
+    synchronized (gate) {
+      contextDrain = contextsDrained;
+      accessCheckDrain = accessChecksDrained;
+    }
+    return CompletableFuture.allOf(contextDrain, accessCheckDrain).minimalCompletionStage();
+  }
+
+  @Override
   public CompletionStage<AuthorizedBackendIdentity> authenticate(
       BackendCredentials credentials, AuthenticationScope requestedScope) {
     Objects.requireNonNull(credentials, "credentials");
@@ -225,8 +237,36 @@ public final class HBaseBackendIdentityProvider
     }
   }
 
+  @Override
+  public CompletionStage<AuthorizedBackendIdentity> authenticateTrusted(
+      Callable<? extends AutoCloseable> source, AuthenticationScope requestedScope) {
+    Objects.requireNonNull(source, "source");
+    Objects.requireNonNull(requestedScope, "requestedScope");
+    if (!scope.equals(requestedScope)) {
+      return rejected(Reason.INSUFFICIENT_PERMISSION);
+    }
+    return activateTrusted(() -> requireHBaseUserContext(source.call()));
+  }
+
+  private static HBaseUserContext requireHBaseUserContext(AutoCloseable context) throws Exception {
+    if (context instanceof HBaseUserContext hbaseContext) return hbaseContext;
+    IllegalArgumentException failure = new IllegalArgumentException(
+        "trusted identity context is not HBase compatible");
+    if (context != null) {
+      try {
+        context.close();
+      } catch (Exception cleanup) {
+        failure.addSuppressed(cleanup);
+      }
+    }
+    throw failure;
+  }
+
   /** Called while holding gate, so accepted work is submitted before shutdown can start. */
   private CompletionStage<AuthorizedBackendIdentity> start(Attempt attempt) {
+    if (contexts.isEmpty()) {
+      contextsDrained = new CompletableFuture<>();
+    }
     contexts.put(attempt.reference, attempt);
     pendingNotifications++;
     attempt.deadline =
@@ -276,6 +316,7 @@ public final class HBaseBackendIdentityProvider
   }
 
   /** Rechecks the configured permissions on this identity's actual backend connection. */
+  @Override
   public CompletionStage<Void> verifyCurrentAccess(AuthorizedBackendIdentity identity) {
     Objects.requireNonNull(identity, "identity");
     synchronized (gate) {
@@ -348,8 +389,9 @@ public final class HBaseBackendIdentityProvider
   }
 
   private void retire(Attempt attempt, AuthorizedBackendIdentity identity) {
+    CompletableFuture<Void> completedDrain = null;
     synchronized (gate) {
-      contexts.remove(attempt.reference, attempt);
+      boolean removed = contexts.remove(attempt.reference, attempt);
       if (identity != null) {
         retiredIdentities.put(identity.contextRef(), identity);
         while (retiredIdentities.size() > maximumContexts) {
@@ -357,6 +399,12 @@ public final class HBaseBackendIdentityProvider
           retiredIdentities.remove(eldest);
         }
       }
+      if (removed && contexts.isEmpty()) {
+        completedDrain = contextsDrained;
+      }
+    }
+    if (completedDrain != null) {
+      completedDrain.complete(null);
     }
     shutdownWhenEmpty();
   }

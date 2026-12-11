@@ -1,6 +1,8 @@
 package io.etcdhbase.hbase.storage;
 
 import io.etcdhbase.core.commit.CommitControlStore;
+import io.etcdhbase.core.commit.BackupMaintenanceFence;
+import io.etcdhbase.core.commit.BackupWriterTicket;
 import io.etcdhbase.core.commit.CommitState;
 import io.etcdhbase.core.commit.ControlSnapshot;
 import io.etcdhbase.core.commit.SystemRecordRead;
@@ -11,7 +13,10 @@ import io.etcdhbase.hbase.connection.HBaseRequestContext;
 import io.etcdhbase.hbase.error.HBaseFailures;
 import io.etcdhbase.spi.identity.AuthorizedBackendIdentity;
 import java.util.Arrays;
+import java.util.List;
+import java.util.Objects;
 import java.util.Optional;
+import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
@@ -25,7 +30,7 @@ import org.apache.hadoop.hbase.client.Get;
 import org.apache.hadoop.hbase.client.Put;
 import org.apache.hadoop.hbase.client.Result;
 
-/** HBase adapter for the one authoritative M2 control row; connections remain factory-owned. */
+/** HBase adapter for the one authoritative M2 control row; this store does not own connections. */
 public final class HBaseCommitControlStore implements CommitControlStore {
   static final byte[] STATE = {'s'};
 
@@ -54,6 +59,7 @@ public final class HBaseCommitControlStore implements CommitControlStore {
   public boolean supportsLeaseBindings() { return leaseBindingsSupported; }
   public boolean supportsLeaseExpiryCheckpoints() { return leaseExpiryCheckpointsSupported; }
   public boolean supportsEventRevisionIndex() { return eventRevisionIndexSupported; }
+  @Override public Optional<String> tableGroupId() { return Optional.of(binding.tableGroupId()); }
 
   public static CompletableFuture<HBaseCommitControlStore> open(
       HBaseConnectionFactory factory,
@@ -70,6 +76,22 @@ public final class HBaseCommitControlStore implements CommitControlStore {
                   binding.supportsLeaseExpiryCheckpoints(descriptor),
                   binding.supportsEventRevisionIndex(descriptor), binding.supportsCompaction(descriptor));
             }))).exceptionallyCompose(failure -> failed(failure));
+  }
+
+  /** Opens a control store over a caller-owned connection without taking ownership of it. */
+  public static CompletableFuture<HBaseCommitControlStore> open(
+      AsyncConnection connection, SystemTableBinding binding, RequestScope scope) {
+    Objects.requireNonNull(connection, "connection");
+    Objects.requireNonNull(binding, "binding");
+    Objects.requireNonNull(scope, "scope");
+    return startRequest(scope, () -> connection.getAdmin().getDescriptor(binding.table())
+        .thenApply(descriptor -> {
+          binding.validate(descriptor);
+          return new HBaseCommitControlStore(connection, binding,
+              binding.supportsAuxiliary(descriptor), binding.supportsLeaseBindings(descriptor),
+              binding.supportsLeaseExpiryCheckpoints(descriptor),
+              binding.supportsEventRevisionIndex(descriptor), binding.supportsCompaction(descriptor));
+        })).exceptionallyCompose(failure -> failed(failure));
   }
 
   @Override
@@ -107,6 +129,36 @@ public final class HBaseCommitControlStore implements CommitControlStore {
       return CompletableFuture.failedFuture(new IllegalArgumentException(
           "control initialization requires a fenced empty initial state"));
     }
+    return writeInitialState(initialState, scope);
+  }
+
+  /**
+   * Initializes a fresh restored target at the verified source watermarks. The target starts
+   * ownerless; the first runtime owner must claim the new generation independently. The caller
+   * must verify the target against its immutable restore root before calling this method.
+   */
+  public CompletableFuture<Boolean> initializeRestoredIfAbsent(
+      CommitState initialState, RequestScope scope) {
+    Objects.requireNonNull(scope, "scope");
+    if (!isRestoredInitialState(initialState)
+        || !initialState.profileFingerprint().equals(binding.profileFingerprint())) {
+      return CompletableFuture.failedFuture(new IllegalArgumentException(
+          "restored control initialization requires a fenced, finalized target baseline"));
+    }
+    return writeInitialState(initialState, scope).thenCompose(created ->
+        read(scope).thenApply(found -> {
+          CommitState persisted = found.map(ControlSnapshot::state).orElseThrow(
+              () -> new IllegalStateException("restored control baseline is not durable"));
+          if (!Arrays.equals(CommitControlMessages.encode(initialState),
+              CommitControlMessages.encode(persisted))) {
+            throw new IllegalStateException(
+                "restored control baseline differs after strong readback");
+          }
+          return created;
+        }));
+  }
+
+  private CompletableFuture<Boolean> writeInitialState(CommitState initialState, RequestScope scope) {
     byte[] encodedState = CommitControlMessages.encode(initialState);
     long requestPayloadBytes = (long) binding.controlRow().length + binding.family().length
         + STATE.length + encodedState.length;
@@ -118,6 +170,29 @@ public final class HBaseCommitControlStore implements CommitControlStore {
     });
   }
 
+  private static boolean isRestoredInitialState(CommitState state) {
+    return state != null
+        && state.formatVersion() == CommitState.FORMAT_VERSION
+        && state.ownerInstance().isEmpty()
+        && state.ownerEpoch() == 0
+        && state.ownerLeaseDeadlineEpochMillis() == 0
+        && state.stateVersion() == 1
+        && state.publishedSequence() == state.finalizedSequence()
+        && state.publishedRevision() == state.finalizedRevision()
+        && state.publication().isEmpty()
+        && state.compactRevision() <= state.finalizedRevision()
+        && state.eventRegistryNamespace().isEmpty()
+        && state.pendingEventRegistryNamespace().isEmpty()
+        && state.eventRegistryAttempts() == 0
+        && !state.supportsAuthorizationBarrier()
+        && state.authorizationBarrierGeneration() == 0
+        && state.compactOperationId().isEmpty()
+        && state.physicalCompactionSummary().isEmpty()
+        && state.backupMaintenanceFence().isEmpty()
+        && state.backupWriterTickets().isEmpty()
+        && state.backupFenceGeneration() == 0;
+  }
+
   @Override
   public CompletableFuture<Boolean> compareAndSet(
       ControlSnapshot observed, CommitState replacement, RequestScope scope) {
@@ -127,6 +202,8 @@ public final class HBaseCommitControlStore implements CommitControlStore {
         || replacement.stateVersion() != Math.addExact(observed.state().stateVersion(), 1)
         || !isValidAuthorizationBarrierTransition(observed.state(), replacement)
         || !isValidPhysicalSummaryTransition(observed.state(), replacement)
+        || !isValidBackupMaintenanceTransition(observed.state(), replacement)
+        || !ticketsMatchTableGroup(replacement, binding.tableGroupId())
         || replacement.supportsEventRevisionIndex() && !eventRevisionIndexSupported
         || replacement.compactOperationId().isPresent() && !compactionSupported) {
       return CompletableFuture.failedFuture(new IllegalArgumentException(
@@ -164,8 +241,11 @@ public final class HBaseCommitControlStore implements CommitControlStore {
             && Arrays.equals(CommitControlMessages.encode(replacement), CommitControlMessages.encode(
                 state.upgradeEventRegistryFormat(state.ownerInstance().orElseThrow(), state.ownerEpoch(), 0,
                     state.pendingEventRegistryNamespace().orElseThrow())));
+        boolean backupMaintenanceUpgrade = state.formatVersion() == CommitState.EVENT_REGISTRY_FORMAT_VERSION
+            && replacement.formatVersion() == CommitState.BACKUP_MAINTENANCE_FORMAT_VERSION
+            && isValidBackupMaintenanceTransition(state, replacement);
         if (!auxiliaryUpgrade && !leaseBindingUpgrade && !leaseExpiryUpgrade && !eventIndexUpgrade
-            && !eventRegistryUpgrade) {
+            && !eventRegistryUpgrade && !backupMaintenanceUpgrade) {
           return CompletableFuture.failedFuture(new IllegalArgumentException("invalid control format upgrade"));
         }
       } catch (IllegalArgumentException | IllegalStateException | ArithmeticException failure) {
@@ -181,6 +261,92 @@ public final class HBaseCommitControlStore implements CommitControlStore {
           .build(controlPut(replacement));
       return table.checkAndMutate(condition).thenApply(result -> result.isSuccess());
     });
+  }
+
+  /** Rejects decoded replacements unless they are exact, legal maintenance state transitions. */
+  static boolean isValidBackupMaintenanceTransition(CommitState observed, CommitState replacement) {
+    boolean backupStateUnchanged = observed.backupMaintenanceFence()
+        .equals(replacement.backupMaintenanceFence())
+        && observed.backupWriterTickets().equals(replacement.backupWriterTickets())
+        && observed.backupFenceGeneration() == replacement.backupFenceGeneration();
+    // Control formats 1 through 6 predate durable backup-maintenance state. Ordinary, separately
+    // validated format upgrades must be allowed while those backup-specific fields remain absent.
+    if (backupStateUnchanged
+        && observed.formatVersion() < CommitState.BACKUP_MAINTENANCE_FORMAT_VERSION
+        && replacement.formatVersion() < CommitState.BACKUP_MAINTENANCE_FORMAT_VERSION) {
+      return true;
+    }
+    if (observed.formatVersion() == replacement.formatVersion() && backupStateUnchanged) return true;
+    try {
+      if (observed.formatVersion() < CommitState.BACKUP_MAINTENANCE_FORMAT_VERSION
+          && replacement.formatVersion() == CommitState.BACKUP_MAINTENANCE_FORMAT_VERSION) {
+        if (replacement.backupMaintenanceFence().isPresent()) {
+          UUID operationId = replacement.backupMaintenanceFence().orElseThrow().operationId();
+          return sameControlState(replacement, observed.beginBackupMaintenance(operationId));
+        }
+        List<BackupWriterTicket> added = replacement.backupWriterTickets().stream()
+            .filter(candidate -> observed.backupWriterTickets().stream()
+                .noneMatch(existing -> existing.ticketId().equals(candidate.ticketId())))
+            .toList();
+        return added.size() == 1
+            && replacement.backupWriterTickets().size() == observed.backupWriterTickets().size() + 1
+            && sameControlState(replacement, observed.admitBackupWriter(added.getFirst()));
+      }
+      if (observed.formatVersion() != CommitState.BACKUP_MAINTENANCE_FORMAT_VERSION
+          || replacement.formatVersion() != CommitState.BACKUP_MAINTENANCE_FORMAT_VERSION) return false;
+      List<BackupWriterTicket> added = replacement.backupWriterTickets().stream()
+          .filter(candidate -> observed.backupWriterTickets().stream()
+              .noneMatch(existing -> existing.ticketId().equals(candidate.ticketId())))
+          .toList();
+      if (added.size() == 1 && replacement.backupWriterTickets().size()
+          == observed.backupWriterTickets().size() + 1) {
+        return sameControlState(replacement, observed.admitBackupWriter(added.getFirst()));
+      }
+      List<BackupWriterTicket> removed = observed.backupWriterTickets().stream()
+          .filter(candidate -> replacement.backupWriterTickets().stream()
+              .noneMatch(existing -> existing.ticketId().equals(candidate.ticketId())))
+          .toList();
+      if (removed.size() == 1 && replacement.backupWriterTickets().size()
+          == observed.backupWriterTickets().size() - 1) {
+        return sameControlState(replacement, observed.releaseBackupWriter(removed.getFirst().ticketId()));
+      }
+      if (replacement.backupMaintenanceFence().isEmpty()) return false;
+      BackupMaintenanceFence fence = replacement.backupMaintenanceFence().orElseThrow();
+      UUID operationId = fence.operationId();
+      if (observed.backupMaintenanceFence().isEmpty()
+          || !observed.backupMaintenanceFence().orElseThrow().operationId().equals(operationId)) {
+        return sameControlState(replacement, observed.beginBackupMaintenance(operationId));
+      }
+      if (fence.phase() == BackupMaintenanceFence.Phase.DRAINING) {
+        return sameControlState(replacement, observed.markBackupDraining(operationId));
+      }
+      if (fence.phase() == BackupMaintenanceFence.Phase.VERIFYING_CLOSURE) {
+        return sameControlState(replacement, observed.beginBackupClosure(operationId));
+      }
+      if (fence.phase() == BackupMaintenanceFence.Phase.CUT_ESTABLISHED) {
+        BackupMaintenanceFence.Cut cut = fence.cut().orElseThrow();
+        return sameControlState(replacement, observed.establishBackupCut(operationId,
+            cut.tableGroupId(), cut.sequence(), cut.revision(), cut.closureDigest(), cut.token()));
+      }
+      if (fence.phase() == BackupMaintenanceFence.Phase.BLOCKED) {
+        return sameControlState(replacement,
+            observed.blockBackupMaintenance(operationId, fence.blockedReason()));
+      }
+      if (fence.phase() == BackupMaintenanceFence.Phase.FENCING
+          && observed.backupMaintenanceFence().orElseThrow().phase() == BackupMaintenanceFence.Phase.BLOCKED) {
+        return sameControlState(replacement, observed.resumeBackupMaintenance(operationId));
+      }
+      if (fence.phase() == BackupMaintenanceFence.Phase.ABORTED) {
+        return sameControlState(replacement, observed.abortBackupMaintenance(operationId));
+      }
+      return false;
+    } catch (IllegalArgumentException | IllegalStateException | ArithmeticException invalid) {
+      return false;
+    }
+  }
+
+  private static boolean sameControlState(CommitState left, CommitState right) {
+    return Arrays.equals(CommitControlMessages.encode(left), CommitControlMessages.encode(right));
   }
 
   /** A decoded/restored replacement cannot bypass the single owner-fenced summary transition. */
@@ -250,7 +416,15 @@ public final class HBaseCommitControlStore implements CommitControlStore {
     if (!state.profileFingerprint().equals(binding.profileFingerprint())) {
       throw new IllegalArgumentException("control state profile differs from its system table binding");
     }
+    if (!ticketsMatchTableGroup(state, binding.tableGroupId())) {
+      throw new IllegalArgumentException("backup writer ticket belongs to another table group");
+    }
     return Optional.of(new ControlSnapshot(state, value));
+  }
+
+  static boolean ticketsMatchTableGroup(CommitState state, String tableGroupId) {
+    return state.backupWriterTickets().stream()
+        .allMatch(ticket -> ticket.tableGroupId().equals(tableGroupId));
   }
 
   private Put controlPut(CommitState state) {
