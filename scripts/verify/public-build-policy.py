@@ -22,18 +22,33 @@ MAVEN_CONSUMER_WORKFLOWS = {
     name: f".github/workflows/{name}.yml"
     for name in (
         "j03", "j04", "j05", "j06", "j07", "j08", "j10", "j11",
-        "j23", "j24", "j36-proof", "m1", "m3", "m4", "m5", "j53-1",
+        "j23", "j24", "j36-proof", "m1", "m3", "m4", "m5", "j53-1", "j57-backup",
     )
 }
-INDEPENDENT_CI_WORKFLOWS = {"j09": ".github/workflows/j09.yml"}
+INDEPENDENT_CI_WORKFLOWS = {
+    "j09": ".github/workflows/j09.yml",
+    "j56-kubernetes": ".github/workflows/j56-kubernetes.yml",
+}
 CI_WORKFLOW_CALLS = {**MAVEN_CONSUMER_WORKFLOWS, **INDEPENDENT_CI_WORKFLOWS}
 CI_WORKFLOW_CALL_ORDER = (
     "j03", "j04", "j05", "j06", "j07", "j08", "j09", "j10",
     "j11", "j23", "j24", "j36-proof", "m1", "m3", "m4", "m5", "j53-1",
+    "j56-kubernetes", "j57-backup",
 )
 MAVEN_CONSUMER_JOB_COUNTS = {name: 1 for name in MAVEN_CONSUMER_WORKFLOWS}
 MAVEN_CONSUMER_JOB_COUNTS.update({"m3": 7, "m4": 8, "m5": 9})
-MAVEN_VALIDATION_JOB_COUNT = 37
+MAVEN_VALIDATION_JOB_COUNT = 39
+SELECTED_TASKS_BY_JOB = {
+    "m3": {
+        "j28-history": "J28.2", "j30": "J30", "j31": "J31", "j32": "J32",
+        "j33": "J33", "j34": "J34", "j35": "J35",
+    },
+    "m4": {f"j{task}": f"J{task}" for task in range(40, 48)},
+    "m5": {
+        "j50": "J50", "j51": "J51", "j52": "J52", "j53": "J53", "j54": "J54",
+        "j55": "J55", "j56": "J56", "j56_2": "J56.2", "j56_3": "J56.3",
+    },
+}
 
 # Keep CI Action pins outside the Maven dependency lock so they do not invalidate its cache key.
 
@@ -100,8 +115,15 @@ def require_status_summary(block, job_ids, label):
         )
         if expected not in block:
             raise ValueError(f"{label} summary is missing {job_id} result")
-    if 'if [[ "$result" != success ]]; then' not in block or 'exit "$failed"' not in block:
-        raise ValueError(f"{label} summary must fail when a job fails or is skipped")
+    selected_gate = (
+        "          SELECTED_TASKS: ${{ inputs.selected_tasks }}\n" in block
+        and "            expected=skipped\n" in block
+        and '            if [[ " $selected_tasks " == *" $task_id "* ]]; then expected=success; fi\n' in block
+        and '            if [[ "$result" != "$expected" ]]; then\n' in block
+        and '          exit "$failed"\n' in block
+    )
+    if not selected_gate:
+        raise ValueError(f"{label} summary must require selected tasks to succeed and unselected tasks to skip")
 
 
 def require_ci_status_summary(block, job_ids):
@@ -109,15 +131,17 @@ def require_ci_status_summary(block, job_ids):
     expected_needs = "    needs:\n" + "".join(f"      - {job_id}\n" for job_id in job_ids)
     if expected_needs not in block:
         raise ValueError("CI summary must depend on the plan and every validation job")
-    if "    if: " + dollar + "{{ always() && !cancelled() }}\n" not in block:
-        raise ValueError("CI summary must run after failures unless cancelled")
+    if "    if: " + dollar + "{{ always() }}\n" not in block:
+        raise ValueError("CI summary must run after every validation result, including cancellation")
 
     expected_environment = {
         "PLAN_RESULT": dollar + "{{ needs.plan.result }}",
         "SELECTED_GROUPS": dollar + "{{ needs.plan.outputs.groups }}",
         "RUN_MAVEN": dollar + "{{ needs.plan.outputs.maven }}",
         "RUN_DOCS": dollar + "{{ needs.plan.outputs.docs }}",
+        "STAGE_CANDIDATE_GATE_RESULT": dollar + "{{ needs.stage-candidate-gate.result }}",
         "MAVEN_RESULT": dollar + "{{ needs.maven-dependencies.result }}",
+        "SHARED_UNIT_TESTS_RESULT": dollar + "{{ needs.shared-unit-tests.result }}",
         "DOCS_RESULT": dollar + "{{ needs.docs-validation.result }}",
     }
     for group in CI_WORKFLOW_CALL_ORDER:
@@ -128,6 +152,31 @@ def require_ci_status_summary(block, job_ids):
             raise ValueError(f"CI summary is missing {name}")
     if "run: python3 scripts/verify/ci_impact.py --check-results\n" not in block:
         raise ValueError("CI summary must validate selected and skipped job results")
+
+
+def require_stage_candidate_gate(block):
+    required = (
+        "    if: ${{ github.event_name == 'pull_request' }}\n",
+        "    runs-on: ubuntu-24.04\n",
+        "      stage: ${{ steps.candidate.outputs.stage }}\n",
+        "      final_task: ${{ steps.candidate.outputs.final_task }}\n",
+        "      candidate_sha: ${{ steps.candidate.outputs.candidate_sha }}\n",
+        "      production_only: ${{ steps.candidate.outputs.production_only }}\n",
+        "          fetch-depth: 0\n",
+        "          persist-credentials: false\n",
+        "          EVENT_PATH: ${{ github.event_path }}\n",
+        "          REPOSITORY: ${{ github.repository }}\n",
+        "          BASE_SHA: ${{ github.event.pull_request.base.sha }}\n",
+        "          HEAD_SHA: ${{ github.event.pull_request.head.sha }}\n",
+        "python3 -B scripts/verify/stage_acceptance.py validate-pr\n",
+        '--event "$EVENT_PATH"\n',
+        '--repository "$REPOSITORY"\n',
+        '--base "$BASE_SHA"\n',
+        '--head "$HEAD_SHA"\n',
+        '--output "$GITHUB_OUTPUT"',
+    )
+    if any(item not in block for item in required):
+        raise ValueError("CI must validate stage-candidate pull requests before selection")
 
 
 def multi_job_summary_policy(workflow, content, validation_job_ids):
@@ -167,6 +216,24 @@ def maven_cache_policy(workflow, content):
             raise ValueError("Maven cache must be tested and populated before it is saved")
         return 1
 
+    if workflow.name == Path(MAVEN_ORCHESTRATION).name:
+        if len(cache_jobs) != 1 or cache_jobs[0][0] != "shared-unit-tests":
+            raise ValueError("CI orchestration must have exactly one shared Maven unit-test consumer")
+        block = cache_jobs[0][1]
+        match = re.search(
+            r"^          cache-dependency-path: \|\n((?:            \S[^\n]*\n)+)",
+            block,
+            re.MULTILINE,
+        )
+        if (not match or tuple(line.strip() for line in match[1].splitlines()) != MAVEN_CACHE_INPUTS
+                or "    needs: [plan, maven-dependencies]\n" not in block
+                or "needs.plan.outputs.maven == 'true'" not in block
+                or "needs.maven-dependencies.result == 'success'" not in block
+                or "          cache-read-only: true\n" not in block
+                or "--run-shared-unit-tests" not in block):
+            raise ValueError("shared unit tests must use the locked Maven cache after successful preparation")
+        return 1
+
     group = Path(workflow).stem
     if group not in MAVEN_CONSUMER_JOB_COUNTS:
         raise ValueError("unexpected Maven cache consumer workflow")
@@ -180,20 +247,18 @@ def maven_cache_policy(workflow, content):
     )
     if input_declaration not in content:
         raise ValueError("Maven consumers must require the shared preparation result")
+    if group in SELECTED_TASKS_BY_JOB and (
+            "      selected_tasks:\n"
+            "        description: JSON task IDs selected by the shared CI impact map.\n"
+            "        required: true\n"
+            "        type: string\n" not in content):
+        raise ValueError("stage workflows must require the shared selected-task map")
 
     dollar = chr(36)
     validation_job_ids = []
     m5_dependencies = {
-        "j56_2": (
-            ("j56",),
-            "    if: " + dollar + "{{ !cancelled() && success() && needs.j56.result == 'success' }}\n",
-        ),
-        "j56_3": (
-            ("j56", "j56_2"),
-            "    if: " + dollar
-            + "{{ !cancelled() && success() && needs.j56.result == 'success' "
-            + "&& needs.j56_2.result == 'success' }}\n",
-        ),
+        "j56_2": ("j56",),
+        "j56_3": ("j56", "j56_2"),
     }
     for job_id, block in cache_jobs:
         match = re.search(
@@ -205,7 +270,8 @@ def maven_cache_policy(workflow, content):
             raise ValueError("Maven cache producer and consumers must use the same complete input key")
         validation_job_ids.append(job_id)
         dependency = m5_dependencies.get(job_id) if group == "m5" else None
-        expected_if = dependency[1] if dependency else "    if: " + dollar + "{{ !cancelled() }}\n"
+        condition_match = re.search(r"^    if: (.+)$", block, re.MULTILINE)
+        condition = condition_match.group(1) if condition_match else ""
         needs_match = re.search(
             r"^    needs:\n((?:      - [^\n]+\n)+)", block, re.MULTILINE)
         has_needs = re.search(r"^    needs:", block, re.MULTILINE) is not None
@@ -214,16 +280,28 @@ def maven_cache_policy(workflow, content):
             if needs_match else None
         )
         required = (
-            expected_if,
+            "!cancelled()",
             "          PREPARATION_RESULT: " + dollar + "{{ inputs.maven_preparation_result }}\n",
             '        run: test "$PREPARATION_RESULT" = success\n',
             "          cache-read-only: true\n",
         )
-        if (any(item not in block for item in required)
+        selected_task = SELECTED_TASKS_BY_JOB.get(group, {}).get(job_id)
+        selection_condition = (
+            f"contains(fromJSON(inputs.selected_tasks), '{selected_task}')"
+            if selected_task else None
+        )
+        dependency_conditions = (
+            ("success()", *(f"needs.{name}.result == 'success'" for name in dependency))
+            if dependency else ()
+        )
+        if (any(item not in condition for item in required[:1])
+                or any(item not in block for item in required[1:])
+                or (selection_condition and selection_condition not in condition)
+                or any(item not in condition for item in dependency_conditions)
                 or (dependency is None and has_needs)
-                or (dependency is not None and actual_needs != dependency[0])):
+                or (dependency is not None and actual_needs != dependency)):
             raise ValueError(
-                "Maven test jobs must use the declared dependency chain, require preparation, "
+                "Maven test jobs must use the declared task/dependency gates, require preparation, "
                 "and read the cache only")
         gate = block.find('run: test "$PREPARATION_RESULT" = success')
         checkout = block.find("uses: actions/checkout@")
@@ -273,11 +351,25 @@ def ci_orchestration_policy(root, content=None):
         "      - main\n"
         "  merge_group:\n"
         "    types:\n"
-        "      - checks_requested"
+        "      - checks_requested\n"
+        "  workflow_dispatch:\n"
+        "    inputs:\n"
+        "      stage:\n"
+        "        description: 阶段候选\n"
+        "        required: true\n"
+        "        type: string\n"
+        "      final_task:\n"
+        "        description: 阶段最终任务声明\n"
+        "        required: true\n"
+        "        type: string\n"
+        "      candidate_sha:\n"
+        "        description: 要运行全量验证的完整候选 commit SHA\n"
+        "        required: true\n"
+        "        type: string"
     )
     events = content.partition("on:\n")[2].partition("\n\npermissions:\n")[0]
     if events != expected_events:
-        raise ValueError("CI must run for main pushes, main PRs, and merge queue checks only")
+        raise ValueError("CI triggers and extensible stage inputs must match the public policy")
 
     reusable_workflows = {MAVEN_PREPARATION, *CI_WORKFLOW_CALLS.values()}
     for reusable_workflow in reusable_workflows:
@@ -288,12 +380,21 @@ def ci_orchestration_policy(root, content=None):
             raise ValueError(f"{reusable_workflow} must run only through the CI orchestrator")
 
     jobs = workflow_job_blocks(content)
-    expected_job_ids = {"plan", "maven-dependencies", "docs-validation", "ci-result", *CI_WORKFLOW_CALLS}
+    expected_job_ids = {
+        "stage-candidate-gate", "plan", "maven-dependencies", "shared-unit-tests",
+        "docs-validation", "ci-result",
+        *CI_WORKFLOW_CALLS,
+    }
     if set(jobs) != expected_job_ids:
         raise ValueError("CI orchestration must call every expected verification workflow exactly once")
 
+    require_stage_candidate_gate(jobs["stage-candidate-gate"])
+
     plan = jobs["plan"]
     if ("    name: CI · 计算影响范围\n" not in plan
+            or "    needs: [stage-candidate-gate]\n" not in plan
+            or "needs.stage-candidate-gate.result != 'failure'" not in plan
+            or "needs.stage-candidate-gate.result != 'cancelled'" not in plan
             or "python3 scripts/verify/test_ci_impact.py\n" not in plan
             or "python3 scripts/verify/ci_impact.py" not in plan
             or "      groups: " + dollar + "{{ steps.selection.outputs.groups }}\n" not in plan):
@@ -304,12 +405,19 @@ def ci_orchestration_policy(root, content=None):
             or "needs.plan.outputs.maven == 'true'" not in preparation
             or f"    uses: ./{MAVEN_PREPARATION}\n" not in preparation):
         raise ValueError("CI must call Maven preparation once when a selected check needs it")
+    shared_tests = jobs["shared-unit-tests"]
+    if ("    needs: [plan, maven-dependencies]\n" not in shared_tests
+            or "needs.plan.outputs.maven == 'true'" not in shared_tests
+            or "needs.maven-dependencies.result == 'success'" not in shared_tests
+            or "--run-shared-unit-tests" not in shared_tests):
+        raise ValueError("shared unit tests must run selected modules only after successful Maven preparation")
     for job_id, workflow in MAVEN_CONSUMER_WORKFLOWS.items():
         block = jobs[job_id]
         required = (
-            "    needs: [plan, maven-dependencies]\n",
+            "    needs: [plan, maven-dependencies, shared-unit-tests]\n",
             "needs.plan.result == 'success'",
             "needs.maven-dependencies.result == 'success'",
+            "needs.shared-unit-tests.result == 'success'",
             "contains(fromJSON(needs.plan.outputs.groups), '" + job_id + "')",
             f"    uses: ./{workflow}\n",
             "    with:\n"
@@ -317,12 +425,13 @@ def ci_orchestration_policy(root, content=None):
         )
         if any(item not in block for item in required):
             raise ValueError(f"{job_id} must run only when selected after shared Maven preparation")
-    independent = jobs["j09"]
-    if ("    needs: plan\n" not in independent
-            or "contains(fromJSON(needs.plan.outputs.groups), 'j09')" not in independent
-            or f"    uses: ./{INDEPENDENT_CI_WORKFLOWS['j09']}\n" not in independent
-            or "maven_preparation_result:" in independent):
-        raise ValueError("J09 must run only when selected and independently of Maven preparation")
+    for job_id, workflow in INDEPENDENT_CI_WORKFLOWS.items():
+        independent = jobs[job_id]
+        if ("    needs: plan\n" not in independent
+                or f"contains(fromJSON(needs.plan.outputs.groups), '{job_id}')" not in independent
+                or f"    uses: ./{workflow}\n" not in independent
+                or "maven_preparation_result:" in independent):
+            raise ValueError(f"{job_id} must run only when selected and independently of Maven preparation")
 
     docs = jobs["docs-validation"]
     if ("    needs: plan\n" not in docs
@@ -331,13 +440,17 @@ def ci_orchestration_policy(root, content=None):
         raise ValueError("CI must run the document diff check only when documents changed")
 
     summary = jobs["ci-result"]
-    expected_summary_jobs = ["plan", "maven-dependencies", "docs-validation", *CI_WORKFLOW_CALL_ORDER]
+    expected_summary_jobs = [
+        "plan", "stage-candidate-gate", "maven-dependencies", "shared-unit-tests",
+        "docs-validation", *CI_WORKFLOW_CALL_ORDER,
+    ]
     require_ci_status_summary(summary, expected_summary_jobs)
     return {
         "maven_preparation_calls": 1,
         "maven_consumer_workflows": len(MAVEN_CONSUMER_WORKFLOWS),
         "maven_validation_jobs": MAVEN_VALIDATION_JOB_COUNT,
         "stable_summary_gate": True,
+        "stage_candidate_gate": True,
         "j09_independent": True,
     }
 

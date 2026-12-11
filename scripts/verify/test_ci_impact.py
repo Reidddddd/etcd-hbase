@@ -5,10 +5,14 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import json
 from pathlib import Path
+import re
+import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 sys.dont_write_bytecode = True
@@ -20,6 +24,50 @@ JDK_SPEC = importlib.util.spec_from_file_location(
     "download_locked_jdk", ROOT / "scripts/dev/download-locked-jdk.py")
 LOCKED_JDK = importlib.util.module_from_spec(JDK_SPEC)
 JDK_SPEC.loader.exec_module(LOCKED_JDK)
+PUBLIC_POLICY_SPEC = importlib.util.spec_from_file_location(
+    "public_build_policy", ROOT / "scripts/verify/public-build-policy.py")
+PUBLIC_BUILD_POLICY = importlib.util.module_from_spec(PUBLIC_POLICY_SPEC)
+PUBLIC_POLICY_SPEC.loader.exec_module(PUBLIC_BUILD_POLICY)
+
+
+def summary_selection(groups, docs=False):
+    return {
+        "groups": groups,
+        "full": groups == list(CI_IMPACT.WORKFLOW_GROUPS),
+        "tasks": {
+            stage: list(tasks) if stage in groups else []
+            for stage, tasks in CI_IMPACT.STAGE_TASKS.items()
+        },
+        "workflow_task_inputs": {
+            stage: list(tasks) if stage in groups else []
+            for stage, tasks in CI_IMPACT.STAGE_TASKS.items()
+        },
+        "modules": CI_IMPACT._maven_modules_for_groups(groups),
+        "maven": any(group in CI_IMPACT.MAVEN_GROUPS for group in groups),
+        "docs": docs,
+        "stage_valid": True,
+    }
+
+
+class PublicBuildOrchestrationPolicyTest(unittest.TestCase):
+    def test_policy_accepts_extensible_stage_inputs_and_candidate_gate(self):
+        result = PUBLIC_BUILD_POLICY.ci_orchestration_policy(ROOT)
+        self.assertTrue(result["stage_candidate_gate"])
+
+    def test_policy_rejects_missing_candidate_gate_summary_dependency(self):
+        workflow = (ROOT / PUBLIC_BUILD_POLICY.MAVEN_ORCHESTRATION).read_text(encoding="utf-8")
+        damaged = workflow.replace("      - stage-candidate-gate\n", "", 1)
+        self.assertNotEqual(workflow, damaged)
+        with self.assertRaises(ValueError):
+            PUBLIC_BUILD_POLICY.ci_orchestration_policy(ROOT, damaged)
+
+    def test_policy_rejects_selection_without_candidate_gate_dependency(self):
+        workflow = (ROOT / PUBLIC_BUILD_POLICY.MAVEN_ORCHESTRATION).read_text(encoding="utf-8")
+        damaged = workflow.replace(
+            "    needs: [stage-candidate-gate]\n", "    needs: []\n", 1)
+        self.assertNotEqual(workflow, damaged)
+        with self.assertRaises(ValueError):
+            PUBLIC_BUILD_POLICY.ci_orchestration_policy(ROOT, damaged)
 
 
 class ImpactSelectionTest(unittest.TestCase):
@@ -79,6 +127,105 @@ class ImpactSelectionTest(unittest.TestCase):
         ))
         self.assertEqual(["j10", "j11", "m1", "m3", "m4", "m5"], selection["groups"])
 
+    def test_j57_commit_page_changes_select_m5_and_register_both_page_suites(self):
+        changed_sources = (
+            "core/src/main/java/io/etcdhbase/core/commit/PagedWorksetIndex.java",
+            "core/src/main/java/io/etcdhbase/core/commit/SystemRecordPage.java",
+        )
+        for path in changed_sources:
+            with self.subTest(path=path):
+                selection = CI_IMPACT.classify_paths((path,))
+                self.assertTrue(selection["full"])
+                self.assertIn("m5", selection["groups"])
+                self.assertEqual(CI_IMPACT.STAGE_TASKS["m5"], selection["tasks"]["m5"])
+
+        task = json.loads((ROOT / "testkit/cases/m5/J52.json").read_text(encoding="utf-8"))
+        registered = {entry["class"]: set(entry["methods"]) for entry in task["tests"]}
+        expected = {
+            "io.etcdhbase.core.commit.PagedWorksetIndexTest": {
+                "pagesLargeOperationAndReadsOnlyCompletedBucketKeyOrder",
+                "incompleteOperationNeverChangesTheCommittedRootAndFailureFencesTheAttempt",
+                "detectsCorruptPagesAndDoesNotReuseAnotherTransaction",
+                "durableStartPreventsBlindReplayOfAnUnfinishedInvocation",
+                "laterCompletedOperationReplacesOneKeyButKeepsAllEventOrdinals",
+                "cancelledCursorFutureDoesNotReleaseItsInFlightReadOrSuppressFailure",
+            },
+            "io.etcdhbase.core.commit.SystemRecordPageTest": {
+                "preservesStorageOrderForLengthFramedIdentities",
+                "rejectsDuplicateIdentitiesRegardlessOfStorageEncoding",
+            },
+        }
+        for class_name, methods in expected.items():
+            with self.subTest(class_name=class_name):
+                self.assertTrue(methods.issubset(registered.get(class_name, set())))
+
+    def test_admin_backup_paths_select_the_registered_admin_module_checks(self):
+        selection = CI_IMPACT.classify_paths((
+            "admin/src/main/java/io/etcdhbase/admin/backup/BackupManifest.java",
+            "admin/src/test/java/io/etcdhbase/admin/backup/BackupManifestJsonReaderTest.java",
+            "docs/admin/j57-backup-plan-status.md",
+        ))
+        self.assertEqual(["j57-backup"], selection["groups"])
+        self.assertEqual([], selection["tasks"]["m5"])
+        self.assertIn("admin", selection["modules"])
+        self.assertTrue(selection["docs"])
+        self.assertFalse(selection["full"])
+
+    def test_j57_backup_cli_has_a_separate_gate_and_unregistered_sources_fail_closed(self):
+        selection = CI_IMPACT.classify_paths(("scripts/dev/admin-command.sh",))
+        self.assertEqual(["j09", "m3", "j57-backup"], selection["groups"])
+        self.assertNotIn("j57-backup", CI_IMPACT.STAGE_TASKS["m5"])
+        self.assertEqual(("J57.1",), CI_IMPACT.WORKFLOW_TASK_REGISTRY["j57-backup"])
+
+        unregistered_backup_source = CI_IMPACT.classify_paths((
+            "admin/src/main/java/io/etcdhbase/admin/backup/BackupSnapshotCoordinator.java",
+        ))
+        self.assertTrue(unregistered_backup_source["full"])
+        self.assertEqual("unrecognized-path", unregistered_backup_source["reason"])
+
+    def test_task_specific_scripts_and_chart_use_registered_checks(self):
+        cases = (
+            ("scripts/verify/m5-report.py", ["m5"], True),
+            ("scripts/verify/j09-locked.py", ["m5"], True),
+            ("scripts/verify/j57-backup.sh", ["j57-backup"], True),
+            ("scripts/verify/report-index.py", ["j09"], False),
+            ("deploy/kubernetes/templates/deployment.yaml", ["j56-kubernetes"], False),
+            ("scripts/verify/j56_kubernetes_chart.py", ["j56-kubernetes"], False),
+            (".github/workflows/j56-kubernetes.yml", ["j56-kubernetes"], False),
+        )
+        for path, expected_groups, expected_maven in cases:
+            with self.subTest(path=path):
+                selection = CI_IMPACT.classify_paths((path,))
+                self.assertEqual(expected_groups, selection["groups"])
+                self.assertEqual(expected_maven, selection["maven"])
+                self.assertFalse(selection["full"])
+        self.assertTrue(CI_IMPACT.classify_paths(("scripts/verify/ci_impact.py",))["full"])
+        for shared_script in (
+            "scripts/dev/go-j03.sh",
+            "scripts/verify/evidence.py",
+            "scripts/verify/j06-source.py",
+            "scripts/verify/m0-spi.py",
+            "scripts/verify/public-build-policy.py",
+            "scripts/verify/test_evidence.py",
+        ):
+            with self.subTest(shared_script=shared_script):
+                self.assertTrue(CI_IMPACT.classify_paths((shared_script,))["full"])
+        chart_workflow = (ROOT / ".github/workflows/j56-kubernetes.yml").read_text(encoding="utf-8")
+        self.assertIn("  workflow_call:", chart_workflow)
+        self.assertNotIn("  workflow_dispatch:", chart_workflow)
+        self.assertNotIn("  pull_request:", chart_workflow)
+
+    def test_j57_1_group_executes_the_packaged_plan_status_commands(self):
+        workflow = (ROOT / ".github/workflows/j57-backup.yml").read_text(encoding="utf-8")
+        script = (ROOT / "scripts/verify/j57-backup.sh").read_text(encoding="utf-8")
+        self.assertIn("bash scripts/verify/j57-backup.sh", workflow)
+        self.assertIn("io.etcdhbase.admin.backup.BackupPlanCommand", script)
+        self.assertIn("io.etcdhbase.admin.backup.BackupStatusCommand", script)
+        self.assertIn("checkpoint_state: NOT_CREATED", script)
+        self.assertIn("checkpoint_state: NOT_READ", script)
+        self.assertIn("artifact_contents: NOT_VERIFIED", script)
+        self.assertIn("consistent_cut: NOT_ESTABLISHED", script)
+
     def test_document_and_code_changes_union_their_checks(self):
         selection = CI_IMPACT.classify_paths((
             "docs/testing/m4-stage-acceptance-report.md",
@@ -89,6 +236,52 @@ class ImpactSelectionTest(unittest.TestCase):
 
 
 class FullFallbackTest(unittest.TestCase):
+    def test_pr_rename_and_deletion_diff_preserves_all_source_paths(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            self._run_git(root, "init", "--quiet")
+            self._run_git(root, "config", "user.name", "CI impact test")
+            self._run_git(root, "config", "user.email", "ci-impact@example.invalid")
+            old_source = root / "core/src/main/java/io/etcdhbase/core/lease/LeaseTimeRules.java"
+            deleted_scenario = root / "testkit/go/internal/scenario/m3_range.go"
+            old_source.parent.mkdir(parents=True)
+            deleted_scenario.parent.mkdir(parents=True)
+            old_source.write_text("class LeaseTimeRules {}\n", encoding="utf-8")
+            deleted_scenario.write_text("package scenario\n", encoding="utf-8")
+            self._run_git(root, "add", "--all")
+            self._run_git(root, "commit", "--quiet", "-m", "base")
+            base_sha = self._run_git(root, "rev-parse", "HEAD")
+
+            old_source.unlink()
+            new_source = root / "core/src/main/java/io/etcdhbase/core/newlease/LeaseRules.java"
+            new_source.parent.mkdir(parents=True)
+            new_source.write_text("class LeaseRules {}\n", encoding="utf-8")
+            deleted_scenario.unlink()
+            self._run_git(root, "add", "--all")
+            self._run_git(root, "commit", "--quiet", "-m", "rename and delete")
+            head_sha = self._run_git(root, "rev-parse", "HEAD")
+
+            changed_paths = CI_IMPACT.git_changed_paths(base_sha, head_sha, root)
+            self.assertEqual({
+                "core/src/main/java/io/etcdhbase/core/lease/LeaseTimeRules.java",
+                "core/src/main/java/io/etcdhbase/core/newlease/LeaseRules.java",
+                "testkit/go/internal/scenario/m3_range.go",
+            }, set(changed_paths or ()))
+            selection = CI_IMPACT.classify_event(
+                "pull_request", base_sha, head_sha, root=root
+            )
+            self.assertTrue(selection["full"])
+
+    def _run_git(self, root: Path, *arguments: str) -> str:
+        result = subprocess.run(
+            ["git", "-C", str(root), *arguments],
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        return result.stdout.strip()
+
     def test_public_spi_storage_format_txn_and_recovery_paths_run_full_suite(self):
         paths = (
             "spi/src/main/java/io/etcdhbase/spi/identity/BackendIdentityProvider.java",
@@ -140,18 +333,20 @@ class FullFallbackTest(unittest.TestCase):
 
 class StableSummaryGateTest(unittest.TestCase):
     def test_docs_only_run_passes_when_maven_and_code_groups_are_skipped(self):
-        selection = {"groups": [], "maven": False, "docs": True}
+        selection = summary_selection([], docs=True)
         statuses = {
             "maven-dependencies": "skipped",
+            "shared-unit-tests": "skipped",
             "docs-validation": "success",
             **{group: "skipped" for group in CI_IMPACT.WORKFLOW_GROUPS},
         }
         self.assertEqual([], CI_IMPACT.validate_results("success", selection, statuses))
 
     def test_selected_group_must_succeed_and_unselected_group_must_skip(self):
-        selection = {"groups": ["m4"], "maven": True, "docs": False}
+        selection = summary_selection(["m4"])
         statuses = {
             "maven-dependencies": "success",
+            "shared-unit-tests": "success",
             "docs-validation": "skipped",
             **{group: ("success" if group == "m4" else "skipped")
                for group in CI_IMPACT.WORKFLOW_GROUPS},
@@ -159,14 +354,28 @@ class StableSummaryGateTest(unittest.TestCase):
         self.assertEqual([], CI_IMPACT.validate_results("success", selection, statuses))
         statuses["m4"] = "skipped"
         self.assertTrue(CI_IMPACT.validate_results("success", selection, statuses))
+
+    def test_chart_only_selection_skips_maven_and_requires_the_chart_gate(self):
+        selection = summary_selection(["j56-kubernetes"])
+        statuses = {
+            "maven-dependencies": "skipped",
+            "shared-unit-tests": "skipped",
+            "docs-validation": "skipped",
+            **{group: ("success" if group == "j56-kubernetes" else "skipped")
+               for group in CI_IMPACT.WORKFLOW_GROUPS},
+        }
+        self.assertFalse(selection["maven"])
+        self.assertEqual([], selection["modules"])
+        self.assertEqual([], CI_IMPACT.validate_results("success", selection, statuses))
         statuses["m4"] = "success"
         statuses["m3"] = "success"
         self.assertTrue(CI_IMPACT.validate_results("success", selection, statuses))
 
     def test_selected_m5_cannot_be_skipped_or_fail(self):
-        selection = {"groups": ["m5"], "maven": True, "docs": False}
+        selection = summary_selection(["m5"])
         statuses = {
             "maven-dependencies": "success",
+            "shared-unit-tests": "success",
             "docs-validation": "skipped",
             **{group: ("success" if group == "m5" else "skipped")
                for group in CI_IMPACT.WORKFLOW_GROUPS},
@@ -178,17 +387,17 @@ class StableSummaryGateTest(unittest.TestCase):
                 self.assertTrue(CI_IMPACT.validate_results("success", selection, statuses))
 
     def test_j53_1_gate_is_selected_and_required_by_the_stable_summary(self):
-        paths = (
-            "scripts/verify/j53_1.sh",
-            ".github/workflows/j53-1.yml",
-            "server/src/test/java/io/etcdhbase/server/commit/PreparationGcCycleTest.java",
-            "hbase/src/test/java/io/etcdhbase/hbase/storage/HBaseSystemRecordClosureIT.java",
-            "hbase/src/test/java/io/etcdhbase/hbase/storage/HBaseSystemRecordRetirementIT.java",
+        cases = (
+            ("scripts/verify/j53_1.sh", False),
+            (".github/workflows/j53-1.yml", True),
+            ("server/src/test/java/io/etcdhbase/server/commit/PreparationGcCycleTest.java", True),
+            ("hbase/src/test/java/io/etcdhbase/hbase/storage/HBaseSystemRecordClosureIT.java", True),
+            ("hbase/src/test/java/io/etcdhbase/hbase/storage/HBaseSystemRecordRetirementIT.java", True),
         )
-        for path in paths:
+        for path, expected_full in cases:
             with self.subTest(path=path):
                 selection = CI_IMPACT.classify_paths((path,))
-                self.assertTrue(selection["full"])
+                self.assertEqual(expected_full, selection["full"])
                 self.assertIn("j53-1", selection["groups"])
         self.assertIn("j53-1", CI_IMPACT.MAVEN_GROUPS)
 
@@ -199,9 +408,10 @@ class StableSummaryGateTest(unittest.TestCase):
         self.assertIn("      - j53-1\n", workflow)
         self.assertIn("RESULT_J53_1: ${{ needs.j53-1.result }}", workflow)
 
-        selection = {"groups": ["j53-1"], "maven": True, "docs": False}
+        selection = summary_selection(["j53-1"])
         statuses = {
             "maven-dependencies": "success",
+            "shared-unit-tests": "success",
             "docs-validation": "skipped",
             **{group: ("success" if group == "j53-1" else "skipped")
                for group in CI_IMPACT.WORKFLOW_GROUPS},
@@ -213,14 +423,343 @@ class StableSummaryGateTest(unittest.TestCase):
                 self.assertTrue(CI_IMPACT.validate_results("success", selection, statuses))
 
     def test_failed_plan_or_maven_preparation_cannot_pass(self):
-        selection = {"groups": ["j03"], "maven": True, "docs": False}
+        selection = summary_selection(["j03"])
         statuses = {
             "maven-dependencies": "failure",
+            "shared-unit-tests": "skipped",
             "docs-validation": "skipped",
             **{group: "skipped" for group in CI_IMPACT.WORKFLOW_GROUPS},
         }
         self.assertTrue(CI_IMPACT.validate_results("failure", selection, statuses))
         self.assertTrue(CI_IMPACT.validate_results("success", selection, statuses))
+
+    def test_shared_unit_test_failure_blocks_selected_integration_groups(self):
+        selection = summary_selection(["m4"])
+        statuses = {
+            "maven-dependencies": "success",
+            "shared-unit-tests": "failure",
+            "docs-validation": "skipped",
+            **{group: ("success" if group == "m4" else "skipped")
+               for group in CI_IMPACT.WORKFLOW_GROUPS},
+        }
+        self.assertTrue(CI_IMPACT.validate_results("success", selection, statuses))
+
+    def test_full_flag_must_match_all_registered_groups(self):
+        selection = summary_selection(["m5"])
+        selection["full"] = True
+        statuses = {
+            "maven-dependencies": "success",
+            "shared-unit-tests": "success",
+            "docs-validation": "skipped",
+            **{group: ("success" if group == "m5" else "skipped")
+               for group in CI_IMPACT.WORKFLOW_GROUPS},
+        }
+        self.assertTrue(CI_IMPACT.validate_results("success", selection, statuses))
+
+    def test_reusable_task_inputs_must_match_the_selected_task_map(self):
+        selection = summary_selection(["m5"])
+        selection["workflow_task_inputs"]["m5"].remove("J52")
+        statuses = {
+            "maven-dependencies": "success",
+            "shared-unit-tests": "success",
+            "docs-validation": "skipped",
+            **{group: ("success" if group == "m5" else "skipped")
+               for group in CI_IMPACT.WORKFLOW_GROUPS},
+        }
+        issues = CI_IMPACT.validate_results("success", selection, statuses)
+        self.assertIn(
+            "m5 reusable workflow task input does not match the selected task map", issues
+        )
+
+    def test_stage_candidate_requires_registered_final_task_and_exact_head(self):
+        candidate_sha = "a" * 40
+        selection = CI_IMPACT.classify_event(
+            "workflow_dispatch",
+            head_sha=candidate_sha,
+            stage="M4",
+            final_task="J47",
+            candidate_sha=candidate_sha,
+        )
+        self.assertTrue(selection["full"])
+        self.assertTrue(selection["stage_valid"])
+        self.assertEqual(list(CI_IMPACT.WORKFLOW_GROUPS), selection["groups"])
+        self.assertFalse(CI_IMPACT.classify_event(
+            "workflow_dispatch", head_sha=candidate_sha, stage="M4", final_task="J46",
+            candidate_sha=candidate_sha,
+        )["stage_valid"])
+        self.assertFalse(CI_IMPACT.classify_event(
+            "workflow_dispatch", head_sha="b" * 40, stage="M4", final_task="J47",
+            candidate_sha=candidate_sha,
+        )["stage_valid"])
+        valid_stages = {"M0": "J09", "M4": "J47"}
+        unregistered_stages = {"M1": "J19", "M2": "J29", "M3": "J36"}
+        for stage, final_task in valid_stages.items():
+            with self.subTest(stage=stage):
+                self.assertTrue(CI_IMPACT.classify_event(
+                    "workflow_dispatch", head_sha=candidate_sha, stage=stage,
+                    final_task=final_task, candidate_sha=candidate_sha,
+                )["stage_valid"])
+        for stage, final_task in unregistered_stages.items():
+            with self.subTest(stage=stage):
+                selection = CI_IMPACT.classify_event(
+                    "workflow_dispatch", head_sha=candidate_sha, stage=stage,
+                    final_task=final_task, candidate_sha=candidate_sha,
+                )
+                self.assertTrue(selection["full"])
+                self.assertFalse(selection["stage_valid"])
+        unavailable = CI_IMPACT.classify_event(
+            "workflow_dispatch", head_sha=candidate_sha, stage="M5", final_task="J59.5",
+            candidate_sha=candidate_sha,
+        )
+        self.assertTrue(unavailable["full"])
+        self.assertFalse(unavailable["stage_valid"])
+        self.assertIn("M5 runner is unregistered",
+                      CI_IMPACT.stage_declaration_error(
+                          "workflow_dispatch", "M5", "J59.5", candidate_sha, candidate_sha
+                      ))
+
+    def test_stage_candidate_pull_request_runs_full_selector_for_registered_runner(self):
+        candidate_sha = "a" * 40
+        with patch.object(CI_IMPACT, "git_changed_paths", return_value=[
+            "docs/testing/stage-candidates/M4.json",
+        ]):
+            selection = CI_IMPACT.classify_event(
+                "pull_request", "b" * 40, candidate_sha, stage="M4",
+                final_task="J47", candidate_sha=candidate_sha,
+            )
+        self.assertTrue(selection["full"])
+        self.assertEqual(list(CI_IMPACT.WORKFLOW_GROUPS), selection["groups"])
+        self.assertEqual("M4", selection["stage"])
+        self.assertTrue(selection["stage_valid"])
+
+        blocked = CI_IMPACT.classify_event(
+            "pull_request", "b" * 40, candidate_sha, stage="M5",
+            final_task="J59.5", candidate_sha=candidate_sha,
+        )
+        self.assertTrue(blocked["full"])
+        self.assertFalse(blocked["stage_valid"])
+
+    def test_ordinary_pull_request_keeps_path_selection_with_candidate_gate_success(self):
+        with patch.object(CI_IMPACT, "git_changed_paths", return_value=[
+            "core/src/main/java/io/etcdhbase/core/lease/LeaseTimeRules.java",
+        ]):
+            selection = CI_IMPACT.classify_event("pull_request", "a" * 40, "b" * 40)
+        self.assertEqual(["m4"], selection["groups"])
+        self.assertFalse(selection["full"])
+        self.assertEqual("", selection["stage"])
+
+    def test_stage_candidate_summary_requires_the_pr_gate_and_combined_groups(self):
+        selection = CI_IMPACT.classify_event(
+            "pull_request", head_sha="a" * 40, stage="M4", final_task="J47",
+            candidate_sha="a" * 40,
+        )
+        selection["workflow_task_inputs"] = {
+            stage: list(tasks) for stage, tasks in selection["tasks"].items()
+        }
+        statuses = {
+            "maven-dependencies": "success",
+            "shared-unit-tests": "success",
+            "docs-validation": "success",
+            "stage-candidate-gate": "success",
+            **{group: "success" for group in CI_IMPACT.WORKFLOW_GROUPS},
+        }
+        issues = CI_IMPACT.validate_results(
+            "success", selection, statuses, "", "pull_request",
+        )
+        self.assertEqual([], issues)
+        statuses["stage-candidate-gate"] = "skipped"
+        issues = CI_IMPACT.validate_results("success", selection, statuses, "", "pull_request")
+        self.assertTrue(any("stage-candidate-gate: expected success" in issue for issue in issues))
+
+    def test_registered_future_stages_fail_closed_until_their_runner_is_registered(self):
+        candidate_sha = "a" * 40
+        for stage, final_task in (("M6", "J67"), ("M7", "J77"), ("M8", "J86")):
+            with self.subTest(stage=stage):
+                selection = CI_IMPACT.classify_event(
+                    "workflow_dispatch", head_sha=candidate_sha, stage=stage,
+                    final_task=final_task, candidate_sha=candidate_sha,
+                )
+                self.assertTrue(selection["full"])
+                self.assertFalse(selection["stage_valid"])
+                error = CI_IMPACT.stage_declaration_error(
+                    "workflow_dispatch", stage, final_task, candidate_sha, candidate_sha
+                )
+                self.assertIn("runner is unregistered", error)
+
+    def test_workflow_dispatch_requires_every_full_group_to_succeed(self):
+        candidate_sha = "a" * 40
+        selection = CI_IMPACT.classify_event(
+            "workflow_dispatch", head_sha=candidate_sha, stage="M4", final_task="J47",
+            candidate_sha=candidate_sha,
+        )
+        selection["workflow_task_inputs"] = {
+            stage: list(tasks) for stage, tasks in selection["tasks"].items()
+        }
+        statuses = {
+            "maven-dependencies": "success",
+            "shared-unit-tests": "success",
+            "docs-validation": "success",
+            **{group: "success" for group in CI_IMPACT.WORKFLOW_GROUPS},
+        }
+        self.assertEqual([], CI_IMPACT.validate_results("success", selection, statuses))
+        statuses["m5"] = "skipped"
+        self.assertTrue(CI_IMPACT.validate_results("success", selection, statuses))
+
+    def test_all_selector_groups_are_wired_to_a_reusable_job_and_summary(self):
+        workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        summary = workflow.split("\n  ci-result:\n", maxsplit=1)[1]
+        self.assertIn("    if: ${{ always() }}", summary)
+        for group in CI_IMPACT.WORKFLOW_GROUPS:
+            env_name = re.sub(r"[^A-Za-z0-9]+", "_", group).upper()
+            with self.subTest(group=group):
+                self.assertIn(f"  {group}:", workflow)
+                self.assertIn(f"uses: ./.github/workflows/{group}.yml", workflow)
+                self.assertIn(f"contains(fromJSON(needs.plan.outputs.groups), '{group}')", workflow)
+                self.assertIn(f"RESULT_{env_name}: ${{{{ needs.{group}.result }}}}", workflow)
+        for stage in CI_IMPACT.STAGE_TASKS:
+            with self.subTest(summary_task_input=stage):
+                self.assertIn(
+                    f"{stage.upper()}_TASKS: ${{{{ needs.plan.outputs.{stage}_tasks }}}}",
+                    summary,
+                )
+
+    def test_task_selection_is_narrowed_only_for_registered_inputs(self):
+        m3 = CI_IMPACT.classify_paths(("testkit/go/internal/scenario/m3_txn.go",))
+        self.assertEqual(["J31", "J32"], m3["tasks"]["m3"])
+        self.assertEqual([], m3["tasks"]["m4"])
+        self.assertEqual([], m3["tasks"]["m5"])
+
+        m4 = CI_IMPACT.classify_paths((
+            "core/src/main/java/io/etcdhbase/core/lease/LeaseTimeRules.java",
+        ))
+        self.assertEqual(["J40", "J41", "J42", "J43"], m4["tasks"]["m4"])
+
+        m5 = CI_IMPACT.classify_paths(("testkit/cases/m5/J56.3.json",))
+        self.assertEqual(["J56", "J56.2", "J56.3"], m5["tasks"]["m5"])
+
+    def test_stage_task_maps_reach_workflow_job_conditions_and_summary(self):
+        ci_workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        for stage in ("m3", "m4", "m5"):
+            workflow = (ROOT / f".github/workflows/{stage}.yml").read_text(encoding="utf-8")
+            with self.subTest(stage=stage):
+                self.assertIn(f"selected_tasks: ${{{{ needs.plan.outputs.{stage}_tasks }}}}", ci_workflow)
+                self.assertIn("selected_tasks:", workflow)
+                self.assertIn("contains(fromJSON(inputs.selected_tasks)", workflow)
+                self.assertIn("SELECTED_TASKS: ${{ inputs.selected_tasks }}", workflow)
+                self.assertIn("expected %s, received %s", workflow)
+                self.assertIn("shared-unit-tests", ci_workflow)
+
+        self.assertEqual(set(CI_IMPACT.WORKFLOW_GROUPS), set(CI_IMPACT.GROUP_MODULES))
+        task_job_ids = {
+            "J28.2": "j28-history",
+            "J56.2": "j56_2",
+            "J56.3": "j56_3",
+        }
+        for stage, task_ids in CI_IMPACT.STAGE_TASKS.items():
+            workflow = (ROOT / f".github/workflows/{stage}.yml").read_text(encoding="utf-8")
+            for task_id in task_ids:
+                job_id = task_job_ids.get(task_id, task_id.lower().replace(".", "_"))
+                with self.subTest(stage=stage, task=task_id):
+                    self.assertIn(f"contains(fromJSON(inputs.selected_tasks), '{task_id}')", workflow)
+                    self.assertIn(f"{job_id}.result", workflow)
+
+    def test_stage_candidate_document_check_uses_the_registered_main_base(self):
+        workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        docs_validation = workflow.split("\n  docs-validation:\n", maxsplit=1)[1].split(
+            "\n  ci-result:\n", maxsplit=1
+        )[0]
+        self.assertIn('[[ "$EVENT_NAME" == "workflow_dispatch" ]]', docs_validation)
+        self.assertIn('git merge-base origin/main "$HEAD_SHA"', docs_validation)
+        self.assertIn('git diff --check "$BASE_SHA...$HEAD_SHA"', docs_validation)
+
+    def test_all_stage_final_tasks_are_manifest_driven_and_inputs_are_future_extensible(self):
+        workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        manifest = json.loads(
+            (ROOT / "docs/testing/stage-candidates/manifest.json").read_text(encoding="utf-8")
+        )
+        for stage, declaration in manifest["stages"].items():
+            error = CI_IMPACT.stage_declaration_error(
+                "workflow_dispatch", stage, declaration["final_task"], "a" * 40, "a" * 40
+            )
+            if stage in {"M0", "M4"}:
+                self.assertEqual("", error)
+                continue
+            self.assertNotEqual("", error)
+        self.assertIn("stage:\n        description: 阶段候选\n        required: true\n        type: string", workflow)
+        self.assertIn("final_task:\n        description: 阶段最终任务声明\n        required: true\n        type: string", workflow)
+        self.assertNotIn("type: choice", workflow)
+        self.assertEqual(manifest["stages"]["M5"]["required_tasks"],
+                         CI_IMPACT._stage_required_tasks("M5"))
+        self.assertEqual([], CI_IMPACT._stage_production_exceptions("M5"))
+        self.assertEqual({"J71.1", "J75"}, {
+            exception["owner"] for exception in CI_IMPACT._stage_production_exceptions("M7")
+        })
+
+    def test_future_manifest_stage_uses_existing_registered_combo_runner(self):
+        future_manifest = {
+            "schema": CI_IMPACT.STAGE_ACCEPTANCE.MANIFEST_SCHEMA,
+            "stages": {
+                "M9": {
+                    "stage": "M9",
+                    "final_task": "J47",
+                    "acceptance_status": "not_signed",
+                    "required_tasks": ["J47"],
+                    "tasks": [{"id": "J47", "status": "registered", "pull_requests": [54]}],
+                    "runner": {
+                        "status": "registered",
+                        "checks": [{"group": "m4", "tasks": ["J47"]}],
+                        "required_tasks": ["J47"],
+                        "entries": [".github/workflows/m4.yml"],
+                    },
+                    "production_only": [],
+                },
+            },
+        }
+        with patch.object(CI_IMPACT, "_load_stage_manifest", return_value=future_manifest):
+            self.assertEqual("", CI_IMPACT.stage_declaration_error(
+                "pull_request", "M9", "J47", "a" * 40, "a" * 40
+            ))
+            invalid = CI_IMPACT.stage_declaration_error(
+                "workflow_dispatch", "M9", "J46", "a" * 40, "a" * 40
+            )
+        self.assertIn("must declare final task J47", invalid)
+
+    def test_main_push_uses_path_selection_and_falls_back_when_diff_is_missing(self):
+        with patch.object(CI_IMPACT, "git_changed_paths", return_value=[
+            "core/src/main/java/io/etcdhbase/core/lease/LeaseTimeRules.java",
+        ]):
+            selection = CI_IMPACT.classify_event("push", "a" * 40, "b" * 40)
+        self.assertEqual(["m4"], selection["groups"])
+        self.assertEqual(["J40", "J41", "J42", "J43"], selection["tasks"]["m4"])
+        with patch.object(CI_IMPACT, "git_changed_paths", return_value=None):
+            incomplete = CI_IMPACT.classify_event("push", "a" * 40, "b" * 40)
+        self.assertTrue(incomplete["full"])
+
+    def test_pull_request_uses_the_changed_task_map(self):
+        with patch.object(CI_IMPACT, "git_changed_paths", return_value=[
+            "testkit/go/internal/scenario/m3_txn.go",
+        ]):
+            selection = CI_IMPACT.classify_event("pull_request", "a" * 40, "b" * 40)
+        self.assertEqual(["m3"], selection["groups"])
+        self.assertEqual(["J31", "J32"], selection["tasks"]["m3"])
+
+    def test_final_task_changes_do_not_claim_stage_closeout(self):
+        m3_final = CI_IMPACT.classify_paths(("testkit/go/internal/scenario/m3_range.go",))
+        self.assertFalse(m3_final["full"])
+        self.assertEqual(["m3"], m3_final["groups"])
+        self.assertEqual(["J34", "J35"], m3_final["tasks"]["m3"])
+        m4_final = CI_IMPACT.classify_paths(("testkit/go/internal/scenario/m4_watch_start.go",))
+        self.assertFalse(m4_final["full"])
+        self.assertEqual(["m4"], m4_final["groups"])
+        self.assertEqual(["J44", "J45", "J46", "J47"], m4_final["tasks"]["m4"])
+        self.assertNotIn("stage", m3_final)
+        self.assertNotIn("stage", m4_final)
+
+        for final_task in ("J59.4", "J59.5"):
+            with self.subTest(final_task=final_task):
+                m5_final = CI_IMPACT.classify_paths((f"testkit/cases/m5/{final_task}.json",))
+                self.assertTrue(m5_final["full"])
+                self.assertFalse(m5_final["stage_valid"])
 
 
 class LockedJdkCacheTest(unittest.TestCase):
