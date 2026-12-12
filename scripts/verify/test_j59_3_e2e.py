@@ -1,0 +1,1683 @@
+"""Fail-closed controls for J59.3 artifact and scenario evidence validation."""
+
+from __future__ import annotations
+
+import errno
+import hashlib
+import json
+import os
+from contextlib import ExitStack
+from pathlib import Path
+import re
+import runpy
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+import xml.etree.ElementTree as ET
+from unittest import mock
+
+import j59_3_e2e as verify
+
+
+class ArtifactBindingTest(unittest.TestCase):
+    def test_run_requires_exact_id_head_and_success(self):
+        run = {"id": verify.J591_RUN_ID, "head_sha": verify.J591_HEAD,
+               "status": "completed", "conclusion": "success"}
+        verify.validate_run(run, verify.J591_RUN_ID, verify.J591_HEAD)
+        for changed in (
+            {**run, "id": verify.J591_RUN_ID + 1},
+            {**run, "head_sha": "0" * 40},
+            {**run, "conclusion": "failure"},
+        ):
+            with self.subTest(changed=changed), self.assertRaises(verify.E2EError):
+                verify.validate_run(changed, verify.J591_RUN_ID, verify.J591_HEAD)
+
+    def test_artifact_requires_pinned_run_name_and_archive_digest(self):
+        artifact = {"id": 12, "name": verify.J591_ARTIFACT, "run_id": verify.J591_RUN_ID,
+                    "expired": False, "digest": f"sha256:{verify.J591_ARCHIVE_SHA256}"}
+        verify.validate_artifact_metadata(
+            artifact, run_id=verify.J591_RUN_ID, name=verify.J591_ARTIFACT,
+            digest=verify.J591_ARCHIVE_SHA256,
+        )
+        for changed in (
+            {**artifact, "name": "same-label-different-artifact"},
+            {**artifact, "run_id": verify.J591_RUN_ID + 1},
+            {**artifact, "digest": "sha256:" + "0" * 64},
+            {**artifact, "expired": True},
+        ):
+            with self.subTest(changed=changed), self.assertRaises(verify.E2EError):
+                verify.validate_artifact_metadata(
+                    changed, run_id=verify.J591_RUN_ID, name=verify.J591_ARTIFACT,
+                    digest=verify.J591_ARCHIVE_SHA256,
+                )
+
+    def test_archive_bytes_are_bound_to_the_pinned_digest(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            archive = Path(temporary) / "artifact.zip"
+            archive.write_bytes(b"pinned archive bytes")
+            digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+            verify.verify_archive_digest(archive, digest)
+            with self.assertRaises(verify.E2EError):
+                verify.verify_archive_digest(archive, "0" * 64)
+
+
+class RuntimePackageTest(unittest.TestCase):
+    def test_package_requires_exact_jar_digests_and_image_evidence(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            runtime = root / "runtime"
+            (runtime / "lib").mkdir(parents=True)
+            (root / "runtime-image").mkdir()
+            jar_records = []
+            for module in ("protocol", "spi", "core", "hbase", "grpc", "admin", "server"):
+                name = f"{module}-0.1.0-SNAPSHOT.jar"
+                contents = f"{module}-jar".encode()
+                (runtime / "lib" / name).write_bytes(contents)
+                jar_records.append({"file": name, "sha256": hashlib.sha256(contents).hexdigest()})
+            source = _write_build_summary(root)
+            (runtime / "runtime-dependencies.json").write_text(json.dumps({
+                "source_checkout": source["checkout"],
+                "source_tree": source["source_tree"],
+                "project_modules": ["admin", "core", "grpc", "hbase", "protocol", "server", "spi"],
+                "classpath_order": jar_records,
+            }))
+            (runtime / "classpath.txt").write_text(
+                ":".join(f"lib/{item['file']}" for item in jar_records)
+            )
+            (runtime / "etcd-hbase").write_text("runtime")
+            (runtime / "container.json").write_text("runtime")
+            (root / "runtime-image" / "summary.json").write_text(json.dumps({
+                "status": "passed", "image_test_passed": True,
+                "image_id": "sha256:" + "a" * 64,
+            }))
+            result = verify.validate_runtime_package(root)
+            self.assertEqual(7, len(result["jars"]))
+            (runtime / "lib" / "protocol-0.1.0-SNAPSHOT.jar").write_bytes(b"changed")
+            with self.assertRaises(verify.E2EError):
+                verify.validate_runtime_package(root)
+
+    def test_package_accepts_pinned_pull_request_merge_checkout(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = _runtime_package(Path(temporary))
+            source = _write_build_summary(root, checkout="f" * 40, checkout_kind="pr-merge")
+            manifest_path = root / "runtime" / "runtime-dependencies.json"
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest.update({"source_checkout": source["checkout"], "source_tree": source["source_tree"]})
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            result = verify.validate_runtime_package(root)
+            self.assertEqual(7, len(result["jars"]))
+            manifest.update({"source_checkout": "0" * 40, "source_tree": "0" * 40})
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            with self.assertRaises(verify.E2EError):
+                verify.validate_runtime_package(root)
+            manifest.update({"source_checkout": source["checkout"], "source_tree": source["source_tree"]})
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            source["pr_head"] = "0" * 40
+            (root / "reproducible" / "summary.json").write_text(json.dumps(source), encoding="utf-8")
+            with self.assertRaises(verify.E2EError):
+                verify.validate_runtime_package(root)
+
+    def test_package_rejects_unpacked_classpath_entries(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = _runtime_package(Path(temporary))
+            classpath = root / "runtime" / "classpath.txt"
+            classpath.write_text(classpath.read_text() + ":server/target/classes")
+            with self.assertRaisesRegex(verify.E2EError, "unpacked classes"):
+                verify.validate_runtime_package(root)
+
+
+class ScenarioReportTest(unittest.TestCase):
+    def test_required_scenarios_must_pass_for_package_and_image_on_both_instances(self):
+        evidence = _complete_evidence()
+        verify.validate_scenario_evidence(
+            evidence, endpoints=_endpoints(), image_digest="sha256:" + "d" * 64,
+        )
+
+    def test_scenarios_fail_closed_on_skip_missing_report_or_cross_head_image(self):
+        evidence = _complete_evidence()
+        evidence["runs"][0]["scenarios"][0]["status"] = "skipped"
+        with self.assertRaises(verify.E2EError):
+            verify.validate_scenario_evidence(
+                evidence, endpoints=_endpoints(), image_digest="sha256:" + "d" * 64,
+            )
+        evidence = _complete_evidence()
+        evidence["runs"].pop()
+        with self.assertRaisesRegex(verify.E2EError, "missing a package/image"):
+            verify.validate_scenario_evidence(
+                evidence, endpoints=_endpoints(), image_digest="sha256:" + "d" * 64,
+            )
+        evidence = _complete_evidence()
+        with self.assertRaises(verify.E2EError):
+            verify.validate_scenario_evidence(
+                evidence, endpoints=_endpoints(), image_digest="sha256:" + "e" * 64,
+            )
+
+    def test_report_endpoint_rejects_embedded_credentials_and_extra_url_parts(self):
+        for endpoint in (
+            "https://user:password@127.0.0.1:23791",
+            "https://127.0.0.1:23791/private",
+            "https://127.0.0.1:23791?token=hidden",
+        ):
+            with self.subTest(endpoint=endpoint):
+                self.assertFalse(verify._loopback_endpoint(endpoint))
+
+    def test_table_initialization_substeps_are_allowlisted_but_still_fail_closed(self):
+        stages = (
+            "table-initialization-readiness", "table-initialization-classpath",
+            "table-initialization-command-prepare", "table-initialization-command-execution",
+            "table-initialization-completion",
+            "table-initialization-inventory",
+        )
+        for stage in stages:
+            with self.subTest(stage=stage):
+                report = verify.failure_report("f" * 40, stage, "io")
+                with self.assertRaisesRegex(
+                        verify.E2EError, f"failed at {stage} \\(io\\)"):
+                    verify.validate_report(report, "f" * 40, _provenance())
+
+    def test_scenario_evidence_rejects_duplicate_target_endpoint_records(self):
+        evidence = _complete_evidence()
+        evidence["runs"].append(dict(evidence["runs"][0]))
+        with self.assertRaisesRegex(verify.E2EError, "duplicated"):
+            verify.validate_scenario_evidence(
+                evidence, endpoints=_endpoints(), image_digest="sha256:" + "d" * 64,
+            )
+
+    def test_report_rejects_old_candidate_head_and_zero_scenarios(self):
+        report = _candidate_report()
+        provenance = _provenance()
+        verify.validate_report(report, "f" * 40, provenance)
+        stale = {**report, "candidate_sha": "0" * 40}
+        with self.assertRaisesRegex(verify.E2EError, "stale candidate_sha"):
+            verify.validate_report(stale, "f" * 40, provenance)
+        empty = _candidate_report()
+        empty["runs"] = []
+        with self.assertRaises(verify.E2EError):
+            verify.validate_report(empty, "f" * 40, provenance)
+        missing_lifecycle = _candidate_report()
+        missing_lifecycle["lifecycle"] = []
+        with self.assertRaisesRegex(verify.E2EError, "omits a required service lifecycle"):
+            verify.validate_report(missing_lifecycle, "f" * 40, provenance)
+        unverified = _provenance()
+        unverified["status"] = "provenance-verified-by-caller"
+        with self.assertRaisesRegex(verify.E2EError, "not produced by the artifact verifier"):
+            verify.validate_report(_candidate_report(), "f" * 40, unverified)
+        unexpected = _candidate_report()
+        unexpected["password"] = "must never be accepted"
+        with self.assertRaisesRegex(verify.E2EError, "unapproved evidence fields"):
+            verify.validate_report(unexpected, "f" * 40, provenance)
+
+    def test_failure_report_preserves_pinned_pr_identity(self):
+        report = verify.failure_report(
+            "f" * 40, "table-initialization-command-execution", "java-no-such-field",
+            "jackson:EnumDeserializer#createContextual.READ_UNKNOWN_ENUM_VALUES_USING_DEFAULT_VALUE",
+        )
+        self.assertEqual(verify.J591_PR, report["j591_pr"])
+        self.assertEqual("failed", report["status"])
+        self.assertEqual("table-initialization-command-execution", report["failure_stage"])
+        self.assertEqual("java-no-such-field", report["failure_class"])
+        self.assertEqual(
+            "jackson:EnumDeserializer#createContextual.READ_UNKNOWN_ENUM_VALUES_USING_DEFAULT_VALUE",
+            report["failure_detail"],
+        )
+        with self.assertRaisesRegex(
+                verify.E2EError,
+                r"failed at table-initialization-command-execution \(java-no-such-field\)"
+                r" \[jackson:EnumDeserializer#createContextual\."
+                r"READ_UNKNOWN_ENUM_VALUES_USING_DEFAULT_VALUE\]"):
+            verify.validate_report(report, "f" * 40, _provenance())
+        unsafe = {**report, "failure_class": "token=/private/secret"}
+        with self.assertRaisesRegex(verify.E2EError, "unapproved values"):
+            verify.validate_report(unsafe, "f" * 40, _provenance())
+        unsafe_detail = {**report, "failure_detail": "jackson:Permission#token=/private/keytab"}
+        with self.assertRaisesRegex(verify.E2EError, "unapproved values"):
+            verify.validate_report(unsafe_detail, "f" * 40, _provenance())
+
+    def test_timeout_report_allows_only_an_allowlisted_stage(self):
+        details = (
+            "tableGroupTableCreation",
+            "tableGroupMetadataInitialization",
+            "tableGroupCreateTable",
+            "tableGroupGetDescriptor",
+            "tableGroupGetRegions",
+            "tableGroupCheckEmpty",
+        )
+        for stage in details:
+            detail = f"j59-3-fixture:InitializeFixture#await.timeout.{stage}"
+            report = verify.failure_report(
+                "f" * 40, "table-initialization-command-execution", "java-timeout", detail,
+            )
+            self.assertEqual("failed", report["status"])
+            self.assertEqual("unknown", report["failure_cause_category"])
+            if detail == verify.TABLE_GROUP_CREATE_TIMEOUT_DETAIL:
+                self.assertEqual("unknown", report["failure_hbase_state"])
+            else:
+                self.assertNotIn("failure_hbase_state", report)
+            with self.subTest(stage=stage), self.assertRaisesRegex(
+                    verify.E2EError,
+                    r"failed at table-initialization-command-execution \(java-timeout\) \["
+                    + re.escape(detail) + r"\] \[cause=unknown\]"):
+                verify.validate_report(report, "f" * 40, _provenance())
+
+        report = verify.failure_report(
+            "f" * 40,
+            "table-initialization-command-execution",
+            "java-timeout",
+            "j59-3-fixture:InitializeFixture#await.timeout.tableGroupCreateTable",
+        )
+        unsafe = {
+            key: value for key, value in report.items()
+            if key != "failure_hbase_state"
+        }
+        unsafe["failure_detail"] = "j59-3-fixture:InitializeFixture#secret=/private/keytab"
+        with self.assertRaisesRegex(verify.E2EError, "unapproved values"):
+            verify.validate_report(unsafe, "f" * 40, _provenance())
+        wrong_shape = {
+            **report,
+            "failure_detail": "j59-3-fixture:InitializeFixture#await.identity.tableGroupCreateTable",
+        }
+        with self.assertRaisesRegex(verify.E2EError, "missing or unapproved fields"):
+            verify.validate_report(wrong_shape, "f" * 40, _provenance())
+        wrong_class = {
+            key: value for key, value in report.items()
+            if key != "failure_cause_category"
+        }
+        wrong_class["failure_class"] = "java-no-such-field"
+        with self.assertRaisesRegex(verify.E2EError, "unapproved values"):
+            verify.validate_report(wrong_class, "f" * 40, _provenance())
+
+    def test_timeout_report_requires_allowlisted_cause_category(self):
+        category = "hbase-regionserver-unavailable"
+        report = verify.failure_report(
+            "f" * 40, "table-initialization-command-execution", "java-timeout",
+            failure_cause_category=category,
+            failure_java_exception="org.apache.hadoop.hbase.NotServingRegionException",
+        )
+        self.assertEqual(category, report["failure_cause_category"])
+        self.assertEqual(
+            "org.apache.hadoop.hbase.NotServingRegionException",
+            report["failure_java_exception"],
+        )
+        with self.assertRaisesRegex(
+                verify.E2EError,
+                r"\[cause=hbase-regionserver-unavailable\] "
+                r"\[exception=org\.apache\.hadoop\.hbase\.NotServingRegionException\]"
+        ):
+            verify.validate_report(report, "f" * 40, _provenance())
+
+        unsafe = {**report, "failure_cause_category": "principal=/private/keytab"}
+        with self.assertRaisesRegex(verify.E2EError, "unapproved values"):
+            verify.validate_report(unsafe, "f" * 40, _provenance())
+
+        sanitized = verify.failure_report(
+            "f" * 40, "table-initialization-command-execution", "java-timeout",
+            failure_cause_category="principal=/private/keytab",
+            failure_java_exception="org.example.SecretException",
+        )
+        self.assertEqual("unknown", sanitized["failure_cause_category"])
+        self.assertNotIn("principal", json.dumps(sanitized))
+        self.assertNotIn("failure_java_exception", sanitized)
+
+        unsafe_exception = {
+            **report,
+            "failure_java_exception": "org.example.SecretException",
+        }
+        with self.assertRaisesRegex(verify.E2EError, "unapproved values"):
+            verify.validate_report(unsafe_exception, "f" * 40, _provenance())
+
+    def test_timeout_report_exposes_only_an_allowlisted_missing_java_class(self):
+        exception_class = "java.lang.NoClassDefFoundError"
+        missing_class = "org.apache.hadoop.hbase.client.MissingClientClass"
+        report = verify.failure_report(
+            "f" * 40,
+            "table-initialization-command-execution",
+            "java-timeout",
+            failure_java_exception=exception_class,
+            failure_missing_java_class=missing_class,
+        )
+        self.assertEqual("failed", report["status"])
+        self.assertEqual(exception_class, report["failure_java_exception"])
+        self.assertEqual(missing_class, report["failure_missing_java_class"])
+        with self.assertRaisesRegex(
+                verify.E2EError,
+                r"\[exception=java\.lang\.NoClassDefFoundError\] "
+                r"\[missing-class=org\.apache\.hadoop\.hbase\.client\.MissingClientClass\]"
+        ):
+            verify.validate_report(report, "f" * 40, _provenance())
+
+        unsafe = {**report, "failure_missing_java_class": "private.package.Secret"}
+        with self.assertRaisesRegex(verify.E2EError, "unapproved values"):
+            verify.validate_report(unsafe, "f" * 40, _provenance())
+
+        sanitized = verify.failure_report(
+            "f" * 40,
+            "table-initialization-command-execution",
+            "java-timeout",
+            failure_java_exception=exception_class,
+            failure_missing_java_class="private=/secret/path",
+        )
+        self.assertNotIn("failure_missing_java_class", sanitized)
+        self.assertNotIn("/secret/path", json.dumps(sanitized))
+
+        wrong_exception = verify.failure_report(
+            "f" * 40,
+            "table-initialization-command-execution",
+            "java-timeout",
+            failure_java_exception="java.lang.IllegalStateException",
+            failure_missing_java_class=missing_class,
+        )
+        self.assertNotIn("failure_missing_java_class", wrong_exception)
+
+    def test_timeout_report_requires_allowlisted_hbase_state_snapshot(self):
+        state = "one-live-regionserver-no-hosted-regions"
+        report = verify.failure_report(
+            "f" * 40,
+            "table-initialization-command-execution",
+            "java-timeout",
+            verify.TABLE_GROUP_CREATE_TIMEOUT_DETAIL,
+            failure_hbase_state=state,
+        )
+        self.assertEqual(state, report["failure_hbase_state"])
+        with self.assertRaisesRegex(verify.E2EError, r"\[hbase-state=one-live-regionserver-no-hosted-regions\]"):
+            verify.validate_report(report, "f" * 40, _provenance())
+
+        unsafe = {**report, "failure_hbase_state": "server=10.0.0.1"}
+        with self.assertRaisesRegex(verify.E2EError, "unapproved values"):
+            verify.validate_report(unsafe, "f" * 40, _provenance())
+
+        sanitized = verify.failure_report(
+            "f" * 40,
+            "table-initialization-command-execution",
+            "java-timeout",
+            verify.TABLE_GROUP_CREATE_TIMEOUT_DETAIL,
+            failure_hbase_state="server=10.0.0.1",
+        )
+        self.assertEqual("unknown", sanitized["failure_hbase_state"])
+        self.assertNotIn("10.0.0.1", json.dumps(sanitized))
+
+        for no_live_state in (
+            "no-live-regionservers-dead-entry",
+            "no-live-regionservers-no-dead-entry",
+        ):
+            with self.subTest(state=no_live_state):
+                report = verify.failure_report(
+                    "f" * 40,
+                    "table-initialization-command-execution",
+                    "java-timeout",
+                    verify.TABLE_GROUP_CREATE_TIMEOUT_DETAIL,
+                    failure_hbase_state=no_live_state,
+                )
+                self.assertEqual(no_live_state, report["failure_hbase_state"])
+                with self.assertRaisesRegex(verify.E2EError, r"\[hbase-state=" + no_live_state + r"\]"):
+                    verify.validate_report(report, "f" * 40, _provenance())
+
+    def test_report_validation_cli_does_not_require_an_artifact_output_directory(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            report = directory / "report.json"
+            provenance = directory / "provenance.json"
+            report.write_text(json.dumps(_candidate_report()), encoding="utf-8")
+            provenance.write_text(json.dumps(_provenance()), encoding="utf-8")
+            result = verify.main([
+                "validate-report", "--report", str(report), "--provenance", str(provenance),
+                "--candidate-sha", "f" * 40,
+            ])
+            self.assertEqual(0, result)
+
+
+class RuntimeFixtureSetupTest(unittest.TestCase):
+    def _load_runner(self):
+        original_path = sys.path[:]
+        try:
+            return runpy.run_path(str(Path(__file__).parent / "j59-3-e2e" / "run.py"))
+        finally:
+            sys.path[:] = original_path
+
+    def test_fixture_pins_legacy_protobuf_for_the_isolated_hbase_server(self):
+        namespace = {"m": "http://maven.apache.org/POM/4.0.0"}
+        repo = Path(__file__).resolve().parents[2]
+        fixture_pom = ET.parse(repo / "scripts/verify/j59-3-e2e/pom.xml").getroot()
+        fixture_protobuf = [
+            dependency.findtext("m:version", namespaces=namespace)
+            for dependency in fixture_pom.findall("m:dependencies/m:dependency", namespace)
+            if dependency.findtext("m:groupId", namespaces=namespace) == "com.google.protobuf"
+            and dependency.findtext("m:artifactId", namespaces=namespace) == "protobuf-java"
+        ]
+        hbase_pom = ET.parse(repo / "hbase/pom.xml").getroot()
+        server_protobuf = hbase_pom.find(
+            ".//m:execution[m:id='stage-hbase-server-protobuf']"
+            "/m:configuration/m:artifactItems/m:artifactItem/m:version",
+            namespace,
+        )
+        app_pom = ET.parse(repo / "pom.xml").getroot()
+        app_protobuf = app_pom.findtext(
+            "m:properties/m:protobuf.version", namespaces=namespace,
+        )
+
+        self.assertEqual(["2.5.0"], fixture_protobuf)
+        self.assertIsNotNone(server_protobuf)
+        self.assertEqual(server_protobuf.text, fixture_protobuf[0])
+        self.assertEqual("4.36.2", app_protobuf)
+
+    def test_fixture_dependency_resolution_requests_private_maven_classification(self):
+        runner = self._load_runner()
+        fixture = runner["SecureRuntimeFixture"].__new__(runner["SecureRuntimeFixture"])
+
+        with tempfile.TemporaryDirectory() as temporary:
+            fixture.workspace = Path(temporary)
+
+            def write_classpath(command, _label, **_kwargs):
+                output_argument = next(
+                    argument for argument in command
+                    if argument.startswith("-Dmdep.outputFile=")
+                )
+                classpath_file = Path(output_argument.split("=", maxsplit=1)[1])
+                classpath_file.write_text("fixture-dependency.jar", encoding="utf-8")
+
+            with mock.patch.object(fixture, "_run_private", side_effect=write_classpath) as run_private:
+                fixture._resolve_fixture_dependencies()
+
+        self.assertEqual("fixture-dependency.jar", fixture.fixture_classpath)
+        self.assertEqual(1, run_private.call_count)
+        self.assertTrue(run_private.call_args.kwargs["classify_maven"])
+
+    def test_auth_registry_command_requests_private_failure_classification(self):
+        runner = self._load_runner()
+        fixture_type = runner["SecureRuntimeFixture"]
+        fixture = fixture_type.__new__(fixture_type)
+        fixture.logs = Path("fixture-logs")
+        fixture.package_secrets = Path("fixture-secrets")
+        fixture.config_dir = Path("fixture-config")
+        with mock.patch.object(fixture, "_artifact_classpath", return_value="published.jar"):
+            with mock.patch.object(fixture, "_run_private") as run_private:
+                fixture._initialize_auth_registry()
+
+        self.assertEqual(1, run_private.call_count)
+        self.assertTrue(run_private.call_args.kwargs["classify_auth_registry"])
+
+    def test_private_logs_are_created_after_the_workspace(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            runtime_root = root / "artifact"
+            runtime = runtime_root / "runtime"
+            runtime.mkdir(parents=True)
+            (runtime / "etcd-hbase").write_text("runtime", encoding="utf-8")
+            workspace = root / "run"
+            runner = self._load_runner()
+            fixture = runner["SecureRuntimeFixture"](
+                workspace, runtime_root, "f" * 40, root / "provenance.json",
+            )
+            self.assertFalse(workspace.exists())
+            fixture._prepare_paths()
+            self.assertEqual(0o700, stat.S_IMODE(fixture.logs.stat().st_mode))
+
+    def test_fixture_compilation_reports_the_failing_substep(self):
+        runner = self._load_runner()
+        fixture_type = runner["SecureRuntimeFixture"]
+        fixture = fixture_type.__new__(fixture_type)
+        fixture.fixture_classpath = "fixture-classpath"
+        fixture.helper_classes = Path("fixture-classes")
+        observed_stages = []
+        commands = []
+
+        def record_command(command, *_args, **_kwargs):
+            observed_stages.append(fixture.failure_stage)
+            commands.append(command)
+
+        def record_artifact_classpath():
+            observed_stages.append(fixture.failure_stage)
+            return "published-artifact-classpath"
+
+        with mock.patch.object(fixture, "_run_private", side_effect=record_command), \
+                mock.patch.object(
+                    fixture, "_artifact_classpath", side_effect=record_artifact_classpath,
+                ):
+            fixture._compile_fixtures()
+
+        self.assertEqual([
+            "secure-hbase-fixture-compile",
+            "published-runtime-classpath",
+            "published-runtime-fixture-compile",
+        ], observed_stages)
+        fixture_compile = commands[0]
+        fixture_classpath_index = fixture_compile.index("-cp") + 1
+        self.assertEqual("fixture-classpath", fixture_compile[fixture_classpath_index])
+        compile_command = commands[-1]
+        classpath_index = compile_command.index("-cp") + 1
+        self.assertEqual(
+            os.pathsep.join(("published-artifact-classpath", "fixture-classpath")),
+            compile_command[classpath_index],
+        )
+
+    def test_table_initialization_reports_readiness_io_substep(self):
+        runner = self._load_runner()
+        fixture_type = runner["SecureRuntimeFixture"]
+        fixture = fixture_type.__new__(fixture_type)
+        fixture.workspace = Path("unused")
+        fixture.fixture_ready = Path("private-readiness")
+        runtime_globals = fixture_type._initialize_real_tables.__globals__
+        patch_readiness = mock.patch.dict(
+            runtime_globals,
+            {"_read_properties": mock.Mock(side_effect=OSError("private"))},
+        )
+        with patch_readiness:
+            with self.assertRaises(OSError):
+                fixture._initialize_real_tables()
+
+        self.assertEqual("table-initialization-readiness", fixture.failure_stage)
+
+    def test_table_initialization_reports_classpath_io_substep(self):
+        runner = self._load_runner()
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            fixture = self._table_initialization_fixture(runner, root)
+            values = self._table_initialization_values(root)
+            runtime_globals = runner["SecureRuntimeFixture"]._initialize_real_tables.__globals__
+            patch_readiness = mock.patch.dict(
+                runtime_globals, {"_read_properties": mock.Mock(return_value=values)},
+            )
+            with patch_readiness, \
+                    mock.patch.object(fixture, "_artifact_classpath", side_effect=OSError("private")):
+                with self.assertRaises(OSError):
+                    fixture._initialize_real_tables()
+
+        self.assertEqual("table-initialization-classpath", fixture.failure_stage)
+
+    def test_table_initialization_reports_command_substep(self):
+        runner = self._load_runner()
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            fixture = self._table_initialization_fixture(runner, root)
+            values = self._table_initialization_values(root)
+            command_failure = runner["FixtureCommandStartError"]("private")
+            runtime_globals = runner["SecureRuntimeFixture"]._initialize_real_tables.__globals__
+            patch_readiness = mock.patch.dict(
+                runtime_globals, {"_read_properties": mock.Mock(return_value=values)},
+            )
+            with patch_readiness, \
+                    mock.patch.object(fixture, "_artifact_classpath", return_value="artifact-classpath"), \
+                    mock.patch.object(fixture, "_run_private", side_effect=command_failure):
+                with self.assertRaises(runner["FixtureCommandStartError"]):
+                    fixture._initialize_real_tables()
+
+        self.assertEqual("table-initialization-command-execution", fixture.failure_stage)
+
+    def test_table_initialization_reports_command_preparation_substep(self):
+        runner = self._load_runner()
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            fixture = self._table_initialization_fixture(runner, root)
+            values = self._table_initialization_values(root)
+            runtime_globals = runner["SecureRuntimeFixture"]._initialize_real_tables.__globals__
+            patch_inputs = mock.patch.dict(
+                runtime_globals, {"_read_properties": mock.Mock(return_value=values)},
+            )
+            patch_required = mock.patch.dict(
+                runtime_globals,
+                {"_required": mock.Mock(side_effect=[
+                    values["hbase_site"], values["admin_keytab"], OSError("private"),
+                ])},
+            )
+            patch_classpath = mock.patch.object(
+                fixture, "_artifact_classpath", return_value="artifact-classpath",
+            )
+            with patch_inputs, patch_required, patch_classpath:
+                with self.assertRaises(OSError):
+                    fixture._initialize_real_tables()
+
+        self.assertEqual("table-initialization-command-prepare", fixture.failure_stage)
+
+    def test_table_initialization_reports_completion_substep(self):
+        runner = self._load_runner()
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            fixture = self._table_initialization_fixture(runner, root)
+            values = self._table_initialization_values(root)
+            runtime_globals = runner["SecureRuntimeFixture"]._initialize_real_tables.__globals__
+            patch_readiness = mock.patch.dict(
+                runtime_globals, {"_read_properties": mock.Mock(return_value=values)},
+            )
+            with patch_readiness, \
+                    mock.patch.object(fixture, "_artifact_classpath", return_value="artifact-classpath"), \
+                    mock.patch.object(fixture, "_run_private"):
+                with self.assertRaisesRegex(runner["FixtureError"], "did not complete"):
+                    fixture._initialize_real_tables()
+
+        self.assertEqual("table-initialization-completion", fixture.failure_stage)
+
+    def test_table_initialization_reports_inventory_io_substep(self):
+        runner = self._load_runner()
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            fixture = self._table_initialization_fixture(runner, root)
+            values = self._table_initialization_values(root)
+            completion = fixture.workspace / "tables-initialized"
+
+            def create_completion(*_args, **_kwargs):
+                completion.write_text("123", encoding="ascii")
+
+            runtime_globals = runner["SecureRuntimeFixture"]._initialize_real_tables.__globals__
+            patches = (
+                mock.patch.dict(
+                    runtime_globals, {"_read_properties": mock.Mock(return_value=values)},
+                ),
+                mock.patch.object(fixture, "_artifact_classpath", return_value="artifact-classpath"),
+                mock.patch.object(fixture, "_run_private", side_effect=create_completion),
+                mock.patch.dict(
+                    runtime_globals, {"_write_json": mock.Mock(side_effect=OSError("private"))},
+                ),
+            )
+            with patches[0], patches[1], patches[2], patches[3]:
+                with self.assertRaises(OSError):
+                    fixture._initialize_real_tables()
+
+        self.assertEqual("table-initialization-inventory", fixture.failure_stage)
+
+    def _table_initialization_fixture(self, runner, root):
+        fixture_type = runner["SecureRuntimeFixture"]
+        fixture = fixture_type.__new__(fixture_type)
+        fixture.workspace = root / "workspace"
+        fixture.workspace.mkdir(parents=True, exist_ok=True)
+        fixture.logs = root / "private-logs"
+        fixture.logs.mkdir(parents=True, exist_ok=True)
+        fixture.config_dir = root / "configs"
+        fixture.config_dir.mkdir(parents=True, exist_ok=True)
+        fixture.fixture_ready = root / "ready.properties"
+        fixture.helper_classes = root / "classes"
+        fixture.fixture_classpath = "fixture-classpath"
+        fixture.hbase_diagnostic_offset = None
+        fixture.client_principal = "client@EXAMPLE"
+        fixture.trust_domain = "example"
+        return fixture
+
+    def _table_initialization_values(self, root):
+        return {
+            "hbase_site": str(root / "hbase-site.xml"),
+            "admin_keytab": str(root / "admin.keytab"),
+            "admin_principal": "admin@EXAMPLE",
+            "service_principal": "service@EXAMPLE",
+            "auth_control_principal": "auth-control@EXAMPLE",
+            "background_principal": "background@EXAMPLE",
+            "krb5_conf": str(root / "krb5.conf"),
+        }
+
+    def test_private_command_errors_use_allowlisted_categories_and_redacted_reports(self):
+        runner = self._load_runner()
+        fixture_type = runner["SecureRuntimeFixture"]
+        fixture = fixture_type.__new__(fixture_type)
+        cases = (
+            (mock.patch("subprocess.run", side_effect=OSError("diagnostic-message-marker")),
+             "command-start", False),
+            (mock.patch(
+                "subprocess.run",
+                side_effect=subprocess.TimeoutExpired(["javac", "diagnostic-path-marker"], 1),
+            ), "command-timeout", False),
+            (mock.patch(
+                "subprocess.run", side_effect=subprocess.SubprocessError("diagnostic-message-marker"),
+            ),
+             "command-error", False),
+            (mock.patch(
+                "subprocess.run", return_value=subprocess.CompletedProcess(["javac"], 1),
+            ), "command-exit", False),
+            (mock.patch(
+                "subprocess.run",
+                return_value=subprocess.CompletedProcess(
+                    ["javac"], 1,
+                    stderr="SecureMiniCluster.java:1: compiler.err.doesnt.exist: diagnostic-type-marker",
+                ),
+            ), "javac-missing-type", True),
+            (mock.patch(
+                "subprocess.run",
+                return_value=subprocess.CompletedProcess(
+                    ["javac"], 1, stderr="unrecognized diagnostic text marker",
+                ),
+            ), "javac-error", True),
+        )
+        for command_patch, expected_class, classify_javac in cases:
+            with self.subTest(failure_class=expected_class):
+                self._assert_private_command_failure(
+                    runner, fixture, command_patch, expected_class, classify_javac,
+                )
+
+    def test_fixture_dependency_failure_exposes_only_a_maven_category(self):
+        runner = self._load_runner()
+        fixture_type = runner["SecureRuntimeFixture"]
+        fixture = fixture_type.__new__(fixture_type)
+        secret_diagnostic = (
+            "Could not transfer artifact private.group:private-artifact:1.0; "
+            "status code: 429; token=private-marker"
+        )
+
+        def fail_with_private_output(command, **kwargs):
+            kwargs["stdout"].write(secret_diagnostic.encode("utf-8"))
+            return subprocess.CompletedProcess(command, 1)
+
+        with mock.patch("subprocess.run", side_effect=fail_with_private_output):
+            with self.assertRaises(runner["FixtureCommandExitError"]) as captured:
+                fixture._run_private(
+                    ["mvnw", "dependency:build-classpath"],
+                    "HBase fixture dependency resolution", timeout=900,
+                    classify_maven=True,
+                )
+
+        self.assertEqual(
+            "maven-central-rate-limited", captured.exception.failure_command_category,
+        )
+        self.assertEqual("command-exit", captured.exception.failure_class)
+        report = verify.failure_report(
+            "f" * 40, "fixture-dependencies", "command-exit",
+            failure_command_category=captured.exception.failure_command_category,
+        )
+        report_text = json.dumps(report)
+        self.assertIn('"failure_command_category": "maven-central-rate-limited"', report_text)
+        self.assertNotIn("private.group", report_text)
+        self.assertNotIn("private-artifact", report_text)
+        self.assertNotIn("token=private-marker", report_text)
+        with self.assertRaisesRegex(verify.E2EError, "maven-central-rate-limited") as failure:
+            verify.validate_report(report, "f" * 40, _provenance())
+        self.assertNotIn("private.group", str(failure.exception))
+        self.assertNotIn("token=private-marker", str(failure.exception))
+
+    def test_maven_failure_classifier_uses_only_fixed_categories(self):
+        runner = self._load_runner()
+        cases = (
+            ("status code: 429", "maven-central-rate-limited"),
+            ("Checksum validation failed for private/artifact", "maven-checksum-mismatch"),
+            ("SHA-256 mismatch for private/artifact", "maven-checksum-mismatch"),
+            ("maven-lock: private coordinate is unapproved", "maven-lock-rejected"),
+            ("Non-parseable POM private/pom.xml", "maven-model-invalid"),
+            ("No plugin found for prefix dependency", "maven-plugin-resolution"),
+            ("Could not find artifact private:artifact:1", "maven-artifact-not-found"),
+            ("Could not transfer artifact private:artifact:1", "maven-transfer-failure"),
+            ("Non-resolvable import POM private:artifact", "maven-dependency-resolution"),
+            ("Dependency convergence error private:artifact", "maven-dependency-conflict"),
+            ("BUILD FAILURE private/path token=marker", "maven-build-failure"),
+            ("unrecognized private diagnostic token=marker", "unknown"),
+        )
+        for diagnostics, expected_category in cases:
+            with self.subTest(category=expected_category):
+                self.assertEqual(
+                    expected_category, runner["_maven_failure_category"](diagnostics),
+                )
+
+        report = verify.failure_report(
+            "f" * 40, "fixture-dependencies", "command-exit",
+            failure_command_category="repository=https://private.invalid/token",
+        )
+        self.assertEqual("unknown", report["failure_command_category"])
+        unsafe_report = {
+            **report,
+            "failure_command_category": "repository=https://private.invalid/token",
+        }
+        with self.assertRaisesRegex(verify.E2EError, "unapproved values") as failure:
+            verify.validate_report(unsafe_report, "f" * 40, _provenance())
+        self.assertNotIn("private.invalid", str(failure.exception))
+
+        wrong_stage = {**report, "failure_stage": "image-runtime"}
+        with self.assertRaisesRegex(verify.E2EError, "unapproved fields"):
+            verify.validate_report(wrong_stage, "f" * 40, _provenance())
+
+        malformed_stage = {**report, "failure_stage": ["auth-registry"]}
+        with self.assertRaisesRegex(verify.E2EError, "unapproved fields"):
+            verify.validate_report(malformed_stage, "f" * 40, _provenance())
+
+    def test_auth_registry_failure_classifier_uses_only_fixed_messages(self):
+        runner = self._load_runner()
+        cases = (
+            ("auth-registry conflict: inspect status before retry", "auth-registry-conflict"),
+            ("auth-registry write outcome may be unknown; inspect status before retry",
+             "auth-registry-write-outcome-unknown"),
+            ("auth-registry input or backend unavailable",
+             "auth-registry-input-or-backend-unavailable"),
+            ("private message with token=marker", "unknown"),
+        )
+        for diagnostics, expected_category in cases:
+            with self.subTest(category=expected_category):
+                self.assertEqual(
+                    expected_category,
+                    runner["_auth_registry_failure_category"](diagnostics),
+                )
+
+        self.assertEqual(
+            "auth-registry-hbase-permission-denied",
+            runner["_auth_registry_hbase_failure_category"](
+                "auth-registry-backend-unavailable", "hbase-permission-denied",
+            ),
+        )
+        self.assertEqual(
+            "auth-registry-backend-unavailable",
+            runner["_auth_registry_hbase_failure_category"](
+                "auth-registry-backend-unavailable", "unknown",
+            ),
+        )
+        self.assertEqual(
+            "auth-registry-conflict",
+            runner["_auth_registry_hbase_failure_category"](
+                "auth-registry-conflict", "hbase-permission-denied",
+            ),
+        )
+
+        report = verify.failure_report(
+            "f" * 40, "auth-registry", "command-exit",
+            failure_command_category="auth-registry-hbase-permission-denied",
+        )
+        plan_report = verify.failure_report(
+            "f" * 40, "auth-registry", "command-exit",
+            failure_command_category="auth-registry-plan-failed",
+        )
+        self.assertEqual(
+            "auth-registry-hbase-permission-denied", report["failure_command_category"],
+        )
+        self.assertEqual("auth-registry-plan-failed", plan_report["failure_command_category"])
+        self.assertNotIn("private", json.dumps(report))
+        with self.assertRaisesRegex(
+            verify.E2EError, "auth-registry-plan-failed",
+        ) as plan_failure:
+            verify.validate_report(plan_report, "f" * 40, _provenance())
+        self.assertNotIn("private", str(plan_failure.exception))
+        with self.assertRaisesRegex(
+            verify.E2EError, "auth-registry-hbase-permission-denied",
+        ) as failure:
+            verify.validate_report(report, "f" * 40, _provenance())
+        self.assertNotIn("private", str(failure.exception))
+
+        wrong_stage = {**report, "failure_stage": "image-runtime"}
+        with self.assertRaisesRegex(verify.E2EError, "unapproved fields"):
+            verify.validate_report(wrong_stage, "f" * 40, _provenance())
+
+        wrong_category = verify.failure_report(
+            "f" * 40, "auth-registry", "command-exit",
+            failure_command_category="maven-build-failure",
+        )
+        self.assertEqual("unknown", wrong_category["failure_command_category"])
+
+    def test_auth_registry_failure_uses_only_new_hbase_log_category(self):
+        runner = self._load_runner()
+        fixture_type = runner["SecureRuntimeFixture"]
+        fixture = fixture_type.__new__(fixture_type)
+        fixture.logs = Path("fixture-logs")
+        fixture.package_secrets = Path("fixture-secrets")
+        fixture.config_dir = Path("fixture-config")
+        failure = runner["FixtureCommandExitError"](
+            "private command failure", failure_command_category=(
+                "auth-registry-input-or-backend-unavailable"
+            ),
+        )
+        plan_command_succeeded = None
+        offset_reader = mock.Mock(return_value=32)
+        hbase_classifier = mock.Mock(return_value="hbase-permission-denied")
+        run_private = mock.Mock(side_effect=[failure, plan_command_succeeded])
+
+        with ExitStack() as patches:
+            patches.enter_context(mock.patch.object(
+                fixture, "_artifact_classpath", return_value="published.jar",
+            ))
+            patches.enter_context(mock.patch.object(fixture, "_run_private", run_private))
+            patches.enter_context(mock.patch.dict(fixture_type._run_private.__globals__, {
+                "_private_log_offset": offset_reader,
+                "_hbase_log_failure_category": hbase_classifier,
+            }))
+            with self.assertRaises(runner["FixtureCommandExitError"]) as captured:
+                fixture._initialize_auth_registry()
+
+        log_path = fixture.logs / "secure-hbase-fixture.log"
+        offset_reader.assert_called_once_with(log_path)
+        hbase_classifier.assert_called_once_with(log_path, 32)
+        self.assertEqual(2, run_private.call_count)
+        self.assertEqual("initialize", run_private.call_args_list[0].args[0][4])
+        self.assertEqual("plan", run_private.call_args_list[1].args[0][4])
+        self.assertEqual(
+            "auth-registry-hbase-permission-denied",
+            captured.exception.failure_command_category,
+        )
+
+    def test_auth_registry_read_only_plan_failure_classifies_original_failure(self):
+        runner = self._load_runner()
+        fixture = runner["SecureRuntimeFixture"].__new__(runner["SecureRuntimeFixture"])
+        plan_failure = runner["FixtureCommandExitError"]("private plan failure")
+        initialization_failure = runner["FixtureCommandExitError"](
+            "private init failure",
+            failure_command_category="auth-registry-input-or-backend-unavailable",
+        )
+        with mock.patch.object(fixture, "_run_private", side_effect=plan_failure):
+            fixture._classify_auth_registry_failure(
+                initialization_failure,
+                ["java", "-cp", "published", "AuthRegistryAdminCommand", "plan"],
+                Path("krb5.conf"), Path("hbase.log"), None,
+            )
+
+        self.assertEqual(
+            "auth-registry-plan-failed", initialization_failure.failure_command_category,
+        )
+        self.assertIsNone(plan_failure.failure_command_category)
+
+    def test_auth_control_fixture_grants_only_its_required_table_actions(self):
+        root = Path(__file__).resolve().parents[2]
+        source = (root / "scripts" / "verify" / "j59-3-e2e" / "InitializeFixture.java")
+        content = source.read_text(encoding="utf-8")
+        control_grant = re.search(
+            r"grant\(admin,\s*control,\s*shortPrincipal\(authControlPrincipal\),"
+            r"(?P<actions>.*?)\);",
+            content,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(control_grant)
+        actions = set(re.findall(
+            r"Permission\.Action\.([A-Z]+)", control_grant.group("actions"),
+        ))
+        self.assertEqual({"READ", "WRITE", "EXEC", "CREATE", "ADMIN"}, actions)
+
+    def test_auth_registry_command_failure_never_exposes_private_output(self):
+        runner = self._load_runner()
+        fixture = runner["SecureRuntimeFixture"].__new__(runner["SecureRuntimeFixture"])
+        private_output = (
+            "auth-registry write outcome may be unknown; inspect status before retry\n"
+            "path=/private/config token=private-marker"
+        )
+
+        def fail_with_private_output(command, **kwargs):
+            kwargs["stdout"].write(private_output.encode("utf-8"))
+            return subprocess.CompletedProcess(command, 2)
+
+        with mock.patch("subprocess.run", side_effect=fail_with_private_output):
+            with self.assertRaises(runner["FixtureCommandExitError"]) as captured:
+                fixture._run_private(
+                    ["java", "AuthRegistryAdminCommand"],
+                    "published runtime authentication registry initialization",
+                    timeout=180, classify_auth_registry=True,
+                )
+
+        self.assertEqual(
+            "auth-registry-write-outcome-unknown",
+            captured.exception.failure_command_category,
+        )
+        self.assertNotIn("private-marker", str(captured.exception))
+        report = verify.failure_report(
+            "f" * 40, "auth-registry", "command-exit",
+            failure_command_category=captured.exception.failure_command_category,
+        )
+        self.assertNotIn("private-marker", json.dumps(report))
+        with self.assertRaisesRegex(
+            verify.E2EError, "auth-registry-write-outcome-unknown",
+        ) as failure:
+            verify.validate_report(report, "f" * 40, _provenance())
+        self.assertNotIn("private-marker", str(failure.exception))
+
+    def test_private_command_environment_io_uses_a_command_category(self):
+        runner = self._load_runner()
+        fixture_type = runner["SecureRuntimeFixture"]
+        fixture = fixture_type.__new__(fixture_type)
+
+        class BrokenEnvironment:
+            def __iter__(self):
+                raise OSError("private")
+
+        environment_patch = mock.patch.object(
+            fixture_type._run_private.__globals__["os"], "environ", BrokenEnvironment(),
+        )
+        run_patch = mock.patch.object(
+            fixture_type._run_private.__globals__["subprocess"], "run",
+        )
+        with environment_patch, run_patch as run_command:
+            with self.assertRaises(runner["FixtureCommandError"]) as captured:
+                fixture._run_private(["java"], "private command", timeout=1)
+
+        run_command.assert_not_called()
+        self.assertEqual("command-error", runner["_failure_class"](captured.exception))
+        report = verify.failure_report(
+            "f" * 40, "table-initialization-command-execution", "command-error",
+        )
+        self.assertNotIn("private", json.dumps(report))
+        with self.assertRaisesRegex(
+                verify.E2EError, "failed at table-initialization-command-execution"):
+            verify.validate_report(report, "f" * 40, _provenance())
+
+    def test_private_command_result_io_uses_a_command_category(self):
+        runner = self._load_runner()
+        fixture_type = runner["SecureRuntimeFixture"]
+        fixture = fixture_type.__new__(fixture_type)
+
+        class BrokenResult:
+            @property
+            def returncode(self):
+                raise OSError("private")
+
+        run_patch = mock.patch.object(
+            fixture_type._run_private.__globals__["subprocess"], "run",
+            return_value=BrokenResult(),
+        )
+        with run_patch:
+            with self.assertRaises(runner["FixtureCommandError"]) as captured:
+                fixture._run_private(["java"], "private command", timeout=1)
+
+        self.assertEqual("command-error", runner["_failure_class"](captured.exception))
+        report = verify.failure_report(
+            "f" * 40, "table-initialization-command-execution", "command-error",
+        )
+        self.assertNotIn("private", json.dumps(report))
+        with self.assertRaisesRegex(
+                verify.E2EError, "failed at table-initialization-command-execution"):
+            verify.validate_report(report, "f" * 40, _provenance())
+
+    def test_os_error_reports_allowlisted_errno_categories_without_details(self):
+        runner = self._load_runner()
+        failure = PermissionError(errno.EACCES, "private", "/private/keytab")
+        failure_class = runner["_failure_class"](failure)
+        self.assertEqual("io-permission", failure_class)
+        self.assertEqual("io-other", runner["_failure_class"](OSError(9999, "private")))
+
+        report = verify.failure_report(
+            "f" * 40, "table-initialization-command-execution", failure_class,
+        )
+        report_text = json.dumps(report)
+        self.assertNotIn("private", report_text)
+        self.assertNotIn("/private/keytab", report_text)
+        with self.assertRaisesRegex(
+                verify.E2EError, r"failed at table-initialization-command-execution \(io-permission\)"):
+            verify.validate_report(report, "f" * 40, _provenance())
+
+    def test_fixture_failure_marker_is_allowlisted_and_report_stays_failed(self):
+        runner = self._load_runner()
+        with tempfile.TemporaryDirectory() as temporary:
+            marker = Path(temporary) / "failure-class"
+            marker.write_text(
+                "java-no-such-field\njackson:EnumDeserializer#createContextual."
+                "READ_UNKNOWN_ENUM_VALUES_USING_DEFAULT_VALUE\n", encoding="ascii",
+            )
+            failure_class, failure_detail, hbase_state = runner["_fixture_failure_marker_info"](marker)
+            self.assertEqual("java-no-such-field", failure_class)
+            self.assertIsNone(hbase_state)
+            self.assertEqual(
+                "jackson:EnumDeserializer#createContextual.READ_UNKNOWN_ENUM_VALUES_USING_DEFAULT_VALUE",
+                failure_detail,
+            )
+            exit_failure = runner["FixtureCommandExitError"](
+                "fixture command failed", failure_class, failure_detail,
+            )
+            self.assertEqual(
+                "jackson:EnumDeserializer#createContextual.READ_UNKNOWN_ENUM_VALUES_USING_DEFAULT_VALUE",
+                runner["_safe_failure_detail"](exit_failure),
+            )
+            report = verify.failure_report("f" * 40, "table-initialization-command-execution",
+                                           failure_class, failure_detail)
+            self.assertEqual("failed", report["status"])
+            report_text = json.dumps(report)
+            self.assertNotIn("credential", report_text)
+            self.assertNotIn("/private/keytab", report_text)
+            with self.assertRaisesRegex(verify.E2EError, "java-no-such-field"):
+                verify.validate_report(report, "f" * 40, _provenance())
+
+            marker.write_text("credential=/private/keytab", encoding="ascii")
+            fallback_class, fallback_detail, fallback_state = runner["_fixture_failure_marker_info"](marker)
+            self.assertEqual("command-exit", fallback_class)
+            self.assertIsNone(fallback_detail)
+            self.assertIsNone(fallback_state)
+            unsafe_failure = runner["FixtureCommandExitError"](
+                "fixture command failed", "java-no-such-field", "credential=/private/keytab",
+            )
+            self.assertIsNone(runner["_safe_failure_detail"](unsafe_failure))
+
+            marker.write_text(
+                "java-timeout\n"
+                "j59-3-fixture:InitializeFixture#await.timeout.tableIdentityActivation\n",
+                encoding="ascii",
+            )
+            timeout_class, timeout_detail, timeout_state = runner["_fixture_failure_marker_info"](marker)
+            self.assertEqual("java-timeout", timeout_class)
+            self.assertIsNone(timeout_state)
+            self.assertEqual(
+                "j59-3-fixture:InitializeFixture#await.timeout.tableIdentityActivation",
+                timeout_detail,
+            )
+            timeout_failure = runner["FixtureCommandExitError"](
+                "fixture command failed", timeout_class, timeout_detail,
+            )
+            self.assertEqual(timeout_detail, runner["_safe_failure_detail"](timeout_failure))
+
+            marker.write_text(
+                "java-timeout\n"
+                + verify.TABLE_GROUP_CREATE_TIMEOUT_DETAIL
+                + "\nno-live-regionservers-dead-entry\n",
+                encoding="ascii",
+            )
+            timeout_class, timeout_detail, timeout_state = runner["_fixture_failure_marker_info"](marker)
+            self.assertEqual("java-timeout", timeout_class)
+            self.assertEqual(verify.TABLE_GROUP_CREATE_TIMEOUT_DETAIL, timeout_detail)
+            self.assertEqual("no-live-regionservers-dead-entry", timeout_state)
+            state_failure = runner["FixtureCommandExitError"](
+                "fixture command failed",
+                timeout_class,
+                timeout_detail,
+                failure_hbase_state=timeout_state,
+            )
+            self.assertEqual(
+                timeout_state, runner["_safe_failure_hbase_state"](state_failure),
+            )
+            state_failure.failure_hbase_state = "server=10.0.0.1"
+            self.assertEqual("unknown", runner["_safe_failure_hbase_state"](state_failure))
+
+            marker.write_text(
+                "java-timeout\n"
+                + verify.TABLE_GROUP_CREATE_TIMEOUT_DETAIL
+                + "\nserver=10.0.0.1\n",
+                encoding="ascii",
+            )
+            self.assertEqual(
+                ("command-exit", None, None), runner["_fixture_failure_marker_info"](marker),
+            )
+
+            marker.write_text(
+                "java-timeout\n"
+                "j59-3-fixture:InitializeFixture#await.timeout.tableIdentityActivation\n"
+                "one-live-regionserver-no-hosted-regions\n",
+                encoding="ascii",
+            )
+            self.assertEqual(
+                ("command-exit", None, None), runner["_fixture_failure_marker_info"](marker),
+            )
+
+            marker.write_text(
+                "java-timeout\n"
+                "j59-3-fixture:InitializeFixture#await.unbounded.tableIdentityActivation\n",
+                encoding="ascii",
+            )
+            self.assertEqual(
+                ("command-exit", None, None), runner["_fixture_failure_marker_info"](marker),
+            )
+
+            marker.write_text("java-timeout\n", encoding="ascii")
+            self.assertEqual(
+                ("java-timeout", None, None), runner["_fixture_failure_marker_info"](marker),
+            )
+
+            marker.write_text(
+                "java-no-such-field\nClass org.apache.hadoop.hbase.Permission field at "
+                "/private/keytab",
+                encoding="ascii",
+            )
+            fallback_class, fallback_detail, fallback_state = runner["_fixture_failure_marker_info"](marker)
+            self.assertEqual("command-exit", fallback_class)
+            self.assertIsNone(fallback_detail)
+            self.assertIsNone(fallback_state)
+            fallback_report = verify.failure_report(
+                "f" * 40, "table-initialization-command-execution", fallback_class,
+            )
+            fallback_text = json.dumps(fallback_report)
+            self.assertNotIn("credential", fallback_text)
+            self.assertNotIn("/private/keytab", fallback_text)
+            with self.assertRaisesRegex(verify.E2EError, "command-exit"):
+                verify.validate_report(fallback_report, "f" * 40, _provenance())
+
+    def test_hbase_failure_log_exposes_only_allowlisted_categories(self):
+        runner = self._load_runner()
+        classify = runner["_hbase_log_failure_category"]
+        cases = (
+            ("MasterNotRunningException", "hbase-master-unavailable"),
+            ("NotServingRegionException", "hbase-regionserver-unavailable"),
+            (
+                "***** ABORTING region server server-name: private reason *****",
+                "hbase-regionserver-aborted",
+            ),
+            ("RetriesExhaustedException", "hbase-rpc-timeout"),
+            ("AccessDeniedException", "hbase-permission-denied"),
+            ("TableExistsException", "hbase-table-state"),
+            ("KeeperException", "zookeeper-unavailable"),
+            ("OutOfMemoryError", "jvm-resource-exhausted"),
+            ("IOException", "hbase-io"),
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            log = Path(temporary) / "private-hbase.log"
+            for exception_name, expected_category in cases:
+                log.write_text(
+                    f"ERROR private-table: org.example.{exception_name}: private-detail\n",
+                    encoding="utf-8",
+                )
+                category = classify(log, 0)
+                self.assertEqual(expected_category, category)
+                self.assertNotIn("private-table", category)
+                self.assertNotIn("private-detail", category)
+
+            abort_log = (
+                "ERROR ***** ABORTING region server server-name: private reason *****\n"
+                "java.lang.IllegalStateException: private stack message\n"
+            )
+            log.write_text(abort_log, encoding="utf-8")
+            category, exception_class, _ = (
+                runner["_hbase_log_failure_diagnostics"](log, 0)
+            )
+            report = verify.failure_report(
+                "f" * 40,
+                "table-initialization-command-execution",
+                "java-timeout",
+                verify.TABLE_GROUP_CREATE_TIMEOUT_DETAIL,
+                failure_cause_category=category,
+                failure_hbase_state="no-live-regionservers-dead-entry",
+                failure_java_exception=exception_class,
+            )
+            safe_report = json.dumps(report)
+            self.assertEqual("hbase-regionserver-aborted", category)
+            self.assertEqual("java.lang.IllegalStateException", exception_class)
+            self.assertIn("java.lang.IllegalStateException", safe_report)
+            self.assertNotIn("server-name", safe_report)
+            self.assertNotIn("private reason", safe_report)
+            self.assertNotIn("private stack message", safe_report)
+            with self.assertRaisesRegex(
+                    verify.E2EError,
+                    r"\[cause=hbase-regionserver-aborted\] "
+                    r"\[hbase-state=no-live-regionservers-dead-entry\] "
+                    r"\[exception=java\.lang\.IllegalStateException\]"
+            ):
+                verify.validate_report(report, "f" * 40, _provenance())
+
+            abort_log = (
+                "ERROR ***** ABORTING region server server-name: private reason *****\n"
+                "java.lang.NoClassDefFoundError: "
+                "org/apache/hadoop/hbase/client/MissingClientClass\n"
+                "    at private.Stack.frame(Stack.java:123)\n"
+            )
+            log.write_text(abort_log, encoding="utf-8")
+            category, exception_class, missing_class = (
+                runner["_hbase_log_failure_diagnostics"](log, 0)
+            )
+            report = verify.failure_report(
+                "f" * 40,
+                "table-initialization-command-execution",
+                "java-timeout",
+                verify.TABLE_GROUP_CREATE_TIMEOUT_DETAIL,
+                failure_cause_category=category,
+                failure_hbase_state="no-live-regionservers-dead-entry",
+                failure_java_exception=exception_class,
+                failure_missing_java_class=missing_class,
+            )
+            safe_report = json.dumps(report)
+            self.assertEqual("java.lang.NoClassDefFoundError", exception_class)
+            self.assertEqual(
+                "org.apache.hadoop.hbase.client.MissingClientClass", missing_class,
+            )
+            self.assertIn("MissingClientClass", safe_report)
+            self.assertNotIn("server-name", safe_report)
+            self.assertNotIn("private reason", safe_report)
+            self.assertNotIn("private.Stack.frame", safe_report)
+            with self.assertRaisesRegex(
+                    verify.E2EError,
+                    r"\[exception=java\.lang\.NoClassDefFoundError\] "
+                    r"\[missing-class=org\.apache\.hadoop\.hbase\.client\.MissingClientClass\]"
+            ):
+                verify.validate_report(report, "f" * 40, _provenance())
+
+            log.write_text(
+                "***** ABORTING region server server-name: private reason *****\n"
+                "java.lang.NoClassDefFoundError: private=/secret/path\n",
+                encoding="utf-8",
+            )
+            _, _, missing_class = runner["_hbase_log_failure_diagnostics"](log, 0)
+            self.assertIsNone(missing_class)
+
+            log.write_text("ERROR MasterNotRunningException\n", encoding="utf-8")
+            start_offset = log.stat().st_size
+            log.write_text(
+                log.read_text(encoding="utf-8") + "ERROR RetriesExhaustedException\n",
+                encoding="utf-8",
+            )
+            self.assertEqual("hbase-rpc-timeout", classify(log, start_offset))
+
+            log.write_text("ERROR private-detail\n", encoding="utf-8")
+            self.assertEqual("unknown", classify(log, 0))
+            self.assertEqual("unknown", classify(log, None))
+
+        timeout_failure = runner["FixtureCommandExitError"](
+            "private command failure",
+            "java-timeout",
+            failure_cause_category="hbase-rpc-timeout",
+        )
+        self.assertEqual("hbase-rpc-timeout", runner["_safe_failure_cause_category"](timeout_failure))
+        timeout_failure.failure_cause_category = "secret=/private/keytab"
+        self.assertEqual("unknown", runner["_safe_failure_cause_category"](timeout_failure))
+
+    def test_table_initialization_attaches_only_safe_hbase_diagnostics(self):
+        runner = self._load_runner()
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            fixture = self._table_initialization_fixture(runner, root)
+            fixture.hbase_diagnostic_offset = 31
+            values = self._table_initialization_values(root)
+            runtime_globals = runner["SecureRuntimeFixture"]._initialize_real_tables.__globals__
+            timeout = runner["FixtureCommandExitError"](
+                "private exception message",
+                "java-timeout",
+                "j59-3-fixture:InitializeFixture#await.timeout.tableGroupCreateTable",
+            )
+            patch_readiness = mock.patch.dict(
+                runtime_globals, {"_read_properties": mock.Mock(return_value=values)},
+            )
+            patch_classpath = mock.patch.object(
+                fixture, "_artifact_classpath", return_value="artifact-classpath",
+            )
+            diagnostics = mock.Mock(return_value=(
+                "hbase-rpc-timeout", "java.lang.NoClassDefFoundError",
+                "org.apache.hadoop.hbase.client.MissingClientClass",
+            ))
+            patch_classifier = mock.patch.dict(
+                runtime_globals, {"_hbase_log_failure_diagnostics": diagnostics},
+            )
+            with patch_readiness, patch_classpath, patch_classifier, \
+                    mock.patch.object(fixture, "_run_private", side_effect=timeout):
+                with self.assertRaises(runner["FixtureCommandExitError"]) as captured:
+                    fixture._initialize_real_tables()
+
+        self.assertEqual("hbase-rpc-timeout", captured.exception.failure_cause_category)
+        self.assertEqual(
+            "java.lang.NoClassDefFoundError", captured.exception.failure_java_exception,
+        )
+        self.assertEqual(
+            "org.apache.hadoop.hbase.client.MissingClientClass",
+            captured.exception.failure_missing_java_class,
+        )
+        diagnostics.assert_called_once_with(fixture.logs / "secure-hbase-fixture.log", 31)
+        safe_report = verify.failure_report(
+            "f" * 40,
+            fixture.failure_stage,
+            captured.exception.failure_class,
+            captured.exception.failure_detail,
+            runner["_safe_failure_cause_category"](captured.exception),
+            failure_java_exception=runner["_safe_failure_java_exception"](captured.exception),
+            failure_missing_java_class=runner["_safe_failure_missing_java_class"](
+                captured.exception,
+            ),
+        )
+        self.assertNotIn("private exception message", json.dumps(safe_report))
+
+    def test_hbase_diagnostic_window_starts_when_fixture_becomes_ready(self):
+        runner = self._load_runner()
+        fixture_type = runner["SecureRuntimeFixture"]
+        fixture = fixture_type.__new__(fixture_type)
+        startup_log = b"ERROR private startup detail\n"
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            fixture.logs = root / "private-logs"
+            fixture.logs.mkdir()
+            fixture.fixture_root = root / "fixture"
+            fixture.fixture_root.mkdir()
+            fixture.helper_classes = root / "classes"
+            fixture.fixture_classpath = "fixture-classpath"
+            ready = fixture.fixture_root / "ready.properties"
+            ready.write_text("ready=true\n", encoding="ascii")
+            launched_commands = []
+
+            def start_fixture(command, **kwargs):
+                launched_commands.append(command)
+                kwargs["stdout"].write(startup_log)
+                kwargs["stdout"].flush()
+                return mock.Mock()
+
+            try:
+                with mock.patch.object(
+                    fixture_type._start_hbase.__globals__["subprocess"],
+                    "Popen",
+                    side_effect=start_fixture,
+                ):
+                    fixture._start_hbase()
+                classpath_index = launched_commands[0].index("-cp") + 1
+                self.assertEqual(
+                    os.pathsep.join((str(fixture.helper_classes), "fixture-classpath")),
+                    launched_commands[0][classpath_index],
+                )
+                self.assertEqual(len(startup_log), fixture.hbase_diagnostic_offset)
+            finally:
+                fixture._close_fixture_log()
+
+    def test_private_java_command_uses_only_a_valid_failure_marker(self):
+        runner = self._load_runner()
+        fixture_type = runner["SecureRuntimeFixture"]
+        fixture = fixture_type.__new__(fixture_type)
+        with tempfile.TemporaryDirectory() as temporary:
+            marker = Path(temporary) / "failure-class"
+            marker.write_text("java-authentication\n", encoding="ascii")
+            run_patch = mock.patch.object(
+                fixture_type._run_private.__globals__["subprocess"], "run",
+                return_value=mock.Mock(returncode=1),
+            )
+            with run_patch:
+                with self.assertRaises(runner["FixtureCommandExitError"]) as captured:
+                    fixture._run_private(
+                        ["java"], "secure HBase table initialization", timeout=1,
+                        failure_marker=marker,
+                    )
+
+        self.assertEqual("java-authentication", captured.exception.failure_class)
+        self.assertEqual("java-authentication", runner["_failure_class"](captured.exception))
+
+    def test_table_initialization_passes_private_failure_marker_to_fixture(self):
+        runner = self._load_runner()
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            fixture = self._table_initialization_fixture(runner, root)
+            values = self._table_initialization_values(root)
+            runtime_globals = runner["SecureRuntimeFixture"]._initialize_real_tables.__globals__
+            patch_readiness = mock.patch.dict(
+                runtime_globals, {"_read_properties": mock.Mock(return_value=values)},
+            )
+            patch_classpath = mock.patch.object(
+                fixture, "_artifact_classpath", return_value="artifact-classpath",
+            )
+            run_patch = mock.patch.object(
+                fixture, "_run_private", side_effect=runner["FixtureCommandStartError"]("private"),
+            )
+            with patch_readiness, patch_classpath, run_patch as run_private:
+                with self.assertRaises(runner["FixtureCommandStartError"]):
+                    fixture._initialize_real_tables()
+
+        command, label = run_private.call_args.args[:2]
+        marker = fixture.workspace / "table-initialization.failure-class"
+        self.assertEqual("secure HBase table initialization", label)
+        classpath_index = command.index("-cp") + 1
+        self.assertEqual(
+            os.pathsep.join((str(fixture.helper_classes), "artifact-classpath",
+                             fixture.fixture_classpath)),
+            command[classpath_index],
+        )
+        self.assertEqual(str(marker), command[-1])
+        self.assertEqual(marker, run_private.call_args.kwargs["failure_marker"])
+
+    def test_execute_restores_secret_ownership_when_a_fixture_step_fails(self):
+        runner = self._load_runner()
+        fixture = runner["SecureRuntimeFixture"].__new__(runner["SecureRuntimeFixture"])
+        fixture.failure_stage = "fixture-initialization"
+        fixture._prepare_paths = mock.Mock(side_effect=runner["FixtureError"]("private"))
+        fixture._stop_all_services = mock.Mock()
+        fixture._stop_hbase = mock.Mock()
+        fixture._remove_image = mock.Mock()
+        fixture._remove_host_secret_link = mock.Mock()
+        fixture._restore_image_secret_ownership = mock.Mock()
+
+        with self.assertRaises(runner["FixtureError"]):
+            fixture.execute()
+
+        fixture._stop_all_services.assert_called_once_with()
+        fixture._stop_hbase.assert_called_once_with()
+        fixture._remove_image.assert_called_once_with()
+        fixture._remove_host_secret_link.assert_called_once_with()
+        fixture._restore_image_secret_ownership.assert_called_once_with()
+        self.assertEqual("fixture-paths", fixture.failure_stage)
+
+    def test_secret_ownership_restore_makes_nested_directories_removable(self):
+        runner = self._load_runner()
+        fixture_type = runner["SecureRuntimeFixture"]
+        with tempfile.TemporaryDirectory() as temporary:
+            image_secrets = Path(temporary) / "image-secrets"
+            tls_secrets = image_secrets / "tls"
+            tls_secrets.mkdir(parents=True)
+            private_key = tls_secrets / "server.key"
+            private_key.write_text("temporary", encoding="ascii")
+            image_secrets.chmod(0o755)
+            tls_secrets.chmod(0o755)
+            private_key.chmod(0o600)
+            fixture = fixture_type.__new__(fixture_type)
+            fixture.image_secrets = image_secrets
+            fixture.image_secret_owner_changed = True
+
+            with mock.patch.object(fixture, "_run_private") as run_private:
+                fixture._restore_image_secret_ownership()
+
+            run_private.assert_called_once_with(
+                ["sudo", "chown", "-R", f"{os.getuid()}:{os.getgid()}", str(image_secrets)],
+                "temporary image secret ownership cleanup", timeout=30,
+            )
+            self.assertEqual(0o700, stat.S_IMODE(image_secrets.stat().st_mode))
+            self.assertEqual(0o700, stat.S_IMODE(tls_secrets.stat().st_mode))
+            self.assertEqual(0o600, stat.S_IMODE(private_key.stat().st_mode))
+            self.assertFalse(fixture.image_secret_owner_changed)
+
+    def _assert_private_command_failure(
+            self, runner, fixture, command_patch, expected_class, classify_javac):
+        with command_patch:
+            with self.assertRaises(runner["FixtureError"]) as captured:
+                fixture._run_private(
+                    ["javac", "diagnostic-argument-marker"], "fixture command", timeout=1,
+                    classify_javac=classify_javac,
+                )
+
+        self.assertEqual(expected_class, runner["_failure_class"](captured.exception))
+        report = verify.failure_report(
+            "f" * 40, "secure-hbase-fixture-compile", expected_class,
+        )
+        report_text = json.dumps(report)
+        self.assertNotIn("diagnostic-message-marker", report_text)
+        self.assertNotIn("diagnostic-path-marker", report_text)
+        self.assertNotIn("diagnostic-argument-marker", report_text)
+        self.assertNotIn("diagnostic-type-marker", report_text)
+        self.assertNotIn("compiler.err.doesnt.exist", report_text)
+        self.assertNotIn("SecureMiniCluster.java", report_text)
+        with self.assertRaisesRegex(
+                verify.E2EError,
+                f"failed at secure-hbase-fixture-compile \\({expected_class}\\)"):
+            verify.validate_report(report, "f" * 40, _provenance())
+
+
+class WorkflowContractTest(unittest.TestCase):
+    def test_workflow_is_independent_read_only_and_does_not_fake_an_after_ci_gate(self):
+        root = Path(__file__).resolve().parents[2]
+        workflow = (root / ".github" / "workflows" / "j59-3-e2e.yml").read_text(encoding="utf-8")
+        self.assertIn("actions: read", workflow)
+        self.assertNotIn("actions: write", workflow)
+        self.assertNotIn("after_ci", workflow)
+        self.assertNotIn("cache: maven", workflow)
+        self.assertNotIn("distribution: jdkfile", workflow)
+        self.assertIn("ETCD_HBASE_JDK21_HOME=%s", workflow)
+        self.assertIn("JAVA_HOME=%s", workflow)
+        self.assertIn("${GITHUB_PATH}", workflow)
+        self.assertIn("actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02", workflow)
+        self.assertIn("j59_3_e2e.py fetch", workflow)
+        verifier = (root / "scripts" / "verify" / "j59_3_e2e.py").read_text(encoding="utf-8")
+        self.assertIn('J591_ARTIFACT = "j59-1-public-build-48540973738-1"', verifier)
+
+
+def _runtime_package(root: Path) -> Path:
+    runtime = root / "runtime"
+    (runtime / "lib").mkdir(parents=True)
+    (root / "runtime-image").mkdir()
+    records = []
+    for module in ("protocol", "spi", "core", "hbase", "grpc", "admin", "server"):
+        contents = (module + " jar").encode()
+        filename = module + "-0.1.0-SNAPSHOT.jar"
+        (runtime / "lib" / filename).write_bytes(contents)
+        records.append({"file": filename, "sha256": hashlib.sha256(contents).hexdigest()})
+    source = _write_build_summary(root)
+    (runtime / "runtime-dependencies.json").write_text(json.dumps({
+        "source_checkout": source["checkout"],
+        "source_tree": source["source_tree"],
+        "project_modules": ["admin", "core", "grpc", "hbase", "protocol", "server", "spi"],
+        "classpath_order": records,
+    }))
+    for filename in verify.REQUIRED_RUNTIME_FILES:
+        path = runtime / filename
+        if filename == "classpath.txt":
+            path.write_text(":".join("lib/" + item["file"] for item in records))
+        elif filename == "runtime-dependencies.json":
+            continue
+        else:
+            path.write_text("runtime")
+    (root / "runtime-image" / "summary.json").write_text(json.dumps({
+        "status": "passed", "image_test_passed": True,
+        "image_id": "sha256:" + "a" * 64,
+    }))
+    return root
+
+
+def _write_build_summary(root: Path, *, checkout: str = verify.J591_HEAD,
+                          checkout_kind: str = "pr-head") -> dict[str, object]:
+    source_tree = "c" * 40
+    base = "b" * 40
+    parents = [base, verify.J591_HEAD] if checkout_kind == "pr-merge" else [base]
+    summary = {
+        "phase": "J09-reproducible",
+        "checkout": checkout,
+        "head": checkout,
+        "source_tree": source_tree,
+        "pr_head": verify.J591_HEAD,
+        "base": base,
+        "checkout_kind": checkout_kind,
+        "parents": parents,
+        "tracked_dirty": False,
+        "identical_jars": True,
+    }
+    directory = root / "reproducible"
+    directory.mkdir(exist_ok=True)
+    (directory / "summary.json").write_text(json.dumps(summary), encoding="utf-8")
+    return summary
+
+
+def _complete_evidence() -> dict[str, object]:
+    runs = []
+    for target in ("package", "image"):
+        for endpoint in _endpoints():
+            scenarios = [{"name": name, "status": "passed"} for name in verify.REQUIRED_SCENARIOS]
+            runs.append({"target": target, "endpoint": endpoint, "scenarios": scenarios})
+    return {"client_version": verify.ETCD_CLIENT_VERSION,
+            "image_digest": "sha256:" + "d" * 64, "runs": runs}
+
+
+def _candidate_report() -> dict[str, object]:
+    return {
+        **_complete_evidence(),
+        "candidate_sha": "f" * 40,
+        "j591_pr": verify.J591_PR,
+        "j591_head": verify.J591_HEAD,
+        "workflow_run_id": verify.J591_RUN_ID,
+        "artifact_name": verify.J591_ARTIFACT,
+        "artifact_digest": f"sha256:{verify.J591_ARCHIVE_SHA256}",
+        "j592_head": verify.J592_HEAD,
+        "status": "passed",
+        "endpoints": list(_endpoints()),
+        "runtime_package": _provenance()["runtime_package"],
+        "lifecycle": [{"name": name, "status": "passed"}
+                      for name in verify.REQUIRED_LIFECYCLE_SCENARIOS],
+    }
+
+
+def _endpoints() -> tuple[str, str]:
+    return "https://127.0.0.1:23791", "https://127.0.0.1:23792"
+
+
+def _provenance() -> dict[str, object]:
+    return {
+        "j591_pr": verify.J591_PR,
+        "j591_head": verify.J591_HEAD,
+        "workflow_run_id": verify.J591_RUN_ID,
+        "artifact_name": verify.J591_ARTIFACT,
+        "artifact_digest": f"sha256:{verify.J591_ARCHIVE_SHA256}",
+        "j592_head": verify.J592_HEAD,
+        "runtime_root": "artifact/public-build",
+        "runtime_package": {
+            "package_files": {"runtime/etcd-hbase": "a" * 64},
+            "jars": {"server-0.1.0.jar": "b" * 64},
+            "j591_image_id": "sha256:" + "a" * 64,
+        },
+        "status": "provenance-verified",
+    }
+
+
+if __name__ == "__main__":
+    unittest.main()
