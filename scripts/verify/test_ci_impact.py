@@ -274,6 +274,18 @@ class ImpactSelectionTest(unittest.TestCase):
 
 
 class M5TestImpactSelectionTest(unittest.TestCase):
+    def test_documented_test_tasks_match_the_selector_mapping(self):
+        document = (ROOT / "docs/build/ci-impact-matrix.md").read_text(encoding="utf-8")
+        header = "| Java 测试路径 | M5 任务 |"
+        expected = "\n".join([
+            header,
+            "| --- | --- |",
+            *(f"| `{path}` | {'、'.join(tasks)} |"
+              for path, tasks in CI_IMPACT.M5_TEST_TASKS.items()),
+        ])
+        tables = [block for block in document.split("\n\n") if block.startswith(header)]
+        self.assertEqual([expected], tables, "sync the M5 test table with M5_TEST_TASKS")
+
     def test_reviewed_test_paths_select_every_registered_consumer(self):
         consumers = registered_m5_integration_consumers()
         for path, tasks in CI_IMPACT.M5_TEST_TASKS.items():

@@ -39,12 +39,13 @@ merge queue 的 `checks_requested` 事件和 `workflow_dispatch` 阶段候选运
 
 ### 1.1. 专用 M5 集成测试
 
-以下路径由 `ci_impact.py` 的 `M5_TEST_TASKS` 精确登记，不能按类名前缀扩大匹配。选择器回归核对文件存在性、M5 登记表中的全部消费者、Maven profile 的实际 include，以及直接使用类名的其他验证脚本；新增消费者时须同步更新映射。
+以下路径由 `ci_impact.py` 的 `M5_TEST_TASKS` 精确登记，不能按类名前缀扩大匹配。选择器回归核对文件存在性、M5 登记表中的全部消费者、Maven profile 的实际 include，以及直接使用类名的其他验证脚本；新增消费者时须同步更新映射。表 2 的完整表格由同一映射生成期望值并作一致性检查，修改映射时须同步更新表格。
 
 **表 2 专用集成测试与任务**
 
 | Java 测试路径 | M5 任务 |
 | --- | --- |
+| `server/src/test/java/io/etcdhbase/server/DynamicOwnerForwardingIT.java` | J54 |
 | `server/src/test/java/io/etcdhbase/server/M5AuthProcessIT.java` | J50 |
 | `server/src/test/java/io/etcdhbase/server/membership/DeploymentBindingLifecycleIT.java` | J50、J54 |
 | `hbase/src/test/java/io/etcdhbase/hbase/storage/J52HistoryCollectionIT.java` | J52 |
