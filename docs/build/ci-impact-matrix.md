@@ -40,7 +40,7 @@ merge queue 的 `checks_requested` 事件和 `workflow_dispatch` 阶段候选运
 
 选择器输出 `unit_test_provider`，在执行摘要和阶段候选证据中记录当前运行由谁提供完整 Java 单测验证：
 
-- 选择了 `j09`：提供者为 `j09`。J09 已对全部 Maven 模块执行两次带完整测试的干净构建，并校验真实测试报告、源码版本及 JAR 一致性；同一运行中的额外 `shared-unit-tests` job 跳过。其他已选集成任务在 Maven 依赖准备成功后即可启动，不再等待这轮重复编译和单测，也不串行等待 J09 完成。最终是否通过仍须等 J09 和所有已选任务成功。
+- 选择了 `j09`：提供者为 `j09`。J09 对全部 Maven 模块执行完整 Java 测试，并校验真实测试报告、源码版本及两次干净构建的 JAR 一致性；同一运行中的额外 `shared-unit-tests` job 跳过。其他已选集成任务在 Maven 依赖准备成功后即可启动，不再等待这轮重复编译和单测，也不串行等待 J09 完成。最终是否通过仍须等 J09 和所有已选任务成功。
 - 未选择 `j09`、但选择了需要 Maven 的验证组：提供者为 `shared-unit-tests`。该 job 继续使用锁定 JDK 21 对所选模块运行 `-DskipITs test`，成功后才启动集成任务。没有 J09 时，跳过、失败或取消共享单测都不能通过汇总。
 - 仅文档或 Kubernetes chart：提供者为 `none`，不额外启动 Java 单测。
 
