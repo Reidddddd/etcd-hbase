@@ -14,9 +14,12 @@
 | `KerberosUserContextIT` | 显式 `kerberos-user-context-it` profile | 真实密码、keytab、ticket cache、Subject 隔离、官方 HBase GSSAPI 握手和错误密码拒绝 |
 | `SecureHBaseAuthenticationIT` | J04 的 `j04-hbase-local` profile | 完整认证、令牌及 ACL 场景；J36 另保留单独的权限撤销场景 |
 | `BackupRestoreLeaseIT` | J09 的 `m0-public` profile | 真实导出导入、过期 Lease 清理、DELETE 事件、存活 Lease 与运行时启动；600 秒超时不变 |
+| `OwnerPeerIdentityInterceptorTest` 与证书 fixture 清理测试 | 普通 UT | 在同一张生成证书上先验证 SAN 内容再验证身份拒绝；进程回收和中断状态仍单独校验 |
 | `AuthSessionServiceTest` 的恢复身份场景 | 普通 UT | 旧 token/转发引用拒绝和目标身份重新认证重试；直接使用该测试类的独立临时目录 |
 
 J09 的构建报告及汇总均要求 `BackupRestoreLeaseIT.runtimeOpensAfterExpiredLeaseKeysAndDeleteEventsAreCommitted` 的真实 XML。迁移测试类型不等于删去恢复覆盖；其他 profile 继续验证各自任务，不再因运行所有 UT 而附带启动这套 HBase 恢复场景。
+
+证书内容的前置断言与身份拒绝共用同一张证书，省去为 fixture 自测重复生成的两张证书。J42 清单仍要求四项 owner 身份校验，并显式要求进程强制终止、回收和中断状态检查；没有删除用于防止错误夹具造成假通过的前置断言。
 
 ## 2. Kerberos 专项入口
 
