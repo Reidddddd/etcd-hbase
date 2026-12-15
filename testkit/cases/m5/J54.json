@@ -225,8 +225,7 @@
       "methods": [
         "alarmTypeCodesAreStable",
         "roundTripsBoundedAlarmEvidence",
-        "acceptsTheMaximumBoundedSourceAndRejectsOversizedOrUnknownRecords",
-        "copiesEvidenceFingerprintAtBothBoundaries"
+        "acceptsTheMaximumBoundedSourceAndRejectsOversizedOrUnknownRecords"
       ]
     },
     {

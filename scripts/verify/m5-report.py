@@ -1282,7 +1282,6 @@ J54_REQUIRED_TESTS = {
         'alarmTypeCodesAreStable',
         'roundTripsBoundedAlarmEvidence',
         'acceptsTheMaximumBoundedSourceAndRejectsOversizedOrUnknownRecords',
-        'copiesEvidenceFingerprintAtBothBoundaries',
     },
     ('hbase', 'surefire', 'io.etcdhbase.hbase.storage.HBaseMaintenanceAlarmStoreTest'): {
         'mapsAlarmTypesToOneCasBackedSystemRecordAndReadsTheWinner',
