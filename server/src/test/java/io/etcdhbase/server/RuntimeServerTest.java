@@ -11,13 +11,18 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.etcdhbase.server.config.RuntimeConfiguration;
 import io.etcdhbase.server.config.M3RuntimeConfiguration;
 import io.etcdhbase.server.config.RuntimeConfigurationLoader;
+import io.etcdhbase.spi.identity.BackendIdentityException;
 import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.PrintStream;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.util.Map;
+import java.util.concurrent.ExecutionException;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -161,6 +166,54 @@ class RuntimeServerTest {
         .putArray("keys").addObject().put("key_id", "key")
         .put("secret_reference", "secret://credential-key");
     return tree;
+  }
+
+  @Test
+  void reportsBoundedRuntimeFailureDiagnosticsWithoutMessages(@TempDir Path directory) throws Exception {
+    Path missing = directory.resolve("missing.json");
+    var errors = new ByteArrayOutputStream();
+    var previous = System.err;
+    int result;
+    try {
+      System.setErr(new PrintStream(errors, true, java.nio.charset.StandardCharsets.UTF_8));
+      result = RuntimeServer.run(new String[] {"--config", missing.toString()});
+    } finally {
+      System.setErr(previous);
+    }
+    assertEquals(1, result);
+    String diagnostic = errors.toString(java.nio.charset.StandardCharsets.UTF_8);
+    assertTrue(diagnostic.contains("runtime server failed category=io exception=NoSuchFileException"
+            + " cause=NoSuchFileException"),
+        diagnostic);
+    assertFalse(diagnostic.contains(missing.toString()), diagnostic);
+  }
+
+  @Test
+  void reportsDeepestWrappedIoFailureWithoutMessages() {
+    String outerMessage = "outer credential=secret-outer";
+    String middleMessage = "middle credential=secret-middle";
+    String innerMessage = "inner credential=secret-inner";
+    var failure = new IOException(
+        outerMessage,
+        new ExecutionException(middleMessage, new NoSuchFileException(innerMessage)));
+
+    String diagnostic = RuntimeServer.failureDiagnostic(failure);
+
+    assertEquals(
+        "category=io exception=IOException cause=NoSuchFileException",
+        diagnostic);
+    assertFalse(diagnostic.contains(outerMessage), diagnostic);
+    assertFalse(diagnostic.contains(middleMessage), diagnostic);
+    assertFalse(diagnostic.contains(innerMessage), diagnostic);
+  }
+
+  @Test
+  void reportsOnlyTheStableBackendIdentityReason() {
+    String diagnostic = RuntimeServer.failureDiagnostic(
+        new IOException(new BackendIdentityException(
+            BackendIdentityException.Reason.INSUFFICIENT_PERMISSION)));
+    assertEquals("category=io exception=IOException cause=BackendIdentityException"
+        + " identity_reason=INSUFFICIENT_PERMISSION", diagnostic);
   }
 
   private ObjectNode example() throws Exception {
