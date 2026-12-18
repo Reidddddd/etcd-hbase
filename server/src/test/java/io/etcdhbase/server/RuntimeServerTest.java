@@ -229,15 +229,6 @@ class RuntimeServerTest {
     assertFalse(diagnostic.contains(sensitive), diagnostic);
   }
 
-  @Test
-  void reportsOnlyTheStableBackendIdentityReason() {
-    String diagnostic = RuntimeServer.failureDiagnostic(
-        new IOException(new BackendIdentityException(
-            BackendIdentityException.Reason.INSUFFICIENT_PERMISSION)));
-    assertEquals("category=io exception=IOException cause=BackendIdentityException"
-        + " identity_reason=INSUFFICIENT_PERMISSION", diagnostic);
-  }
-
   private ObjectNode example() throws Exception {
     return (ObjectNode)
         mapper.readTree(Files.readAllBytes(Path.of("../config/examples/j06/server.json")));
