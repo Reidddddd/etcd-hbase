@@ -1,5 +1,6 @@
 package io.etcdhbase.hbase.identity;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -14,6 +15,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.hbase.HBaseConfiguration;
+import org.apache.hadoop.hbase.shaded.org.apache.zookeeper.client.ZKClientConfig;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
@@ -27,6 +29,36 @@ class ZookeeperClusterIdTest {
         "org.apache.hadoop.hbase.client.ZKConnectionRegistry");
     configuration.setInt("zookeeper.registry.async.get.timeout", 0);
     assertThrows(IOException.class, () -> ZookeeperClusterId.discover(configuration));
+  }
+
+  @Test
+  void defaultsDiscoveryBudgetAboveKnownSlowSessionEstablishment() throws Exception {
+    assertEquals(
+        30_000,
+        ZookeeperClusterId.discoveryTimeoutMillis(HBaseConfiguration.create()));
+  }
+
+  @Test
+  void keepsExplicitDiscoveryBudgetOverride() throws Exception {
+    Configuration configuration = HBaseConfiguration.create();
+    configuration.setLong("zookeeper.registry.async.get.timeout", 2_000);
+    assertEquals(2_000, ZookeeperClusterId.discoveryTimeoutMillis(configuration));
+  }
+
+  @Test
+  void preservesShorterExplicitZooKeeperRequestTimeout() {
+    Configuration configuration = HBaseConfiguration.create();
+    configuration.setLong("hbase.zookeeper.property.request.timeout", 500);
+    assertEquals(500, ZookeeperClusterId.discoveryClientConfiguration(configuration)
+        .getLong(ZKClientConfig.ZOOKEEPER_REQUEST_TIMEOUT, 0));
+  }
+
+  @Test
+  void capsLongExplicitZooKeeperRequestTimeoutAtCloseBound() {
+    Configuration configuration = HBaseConfiguration.create();
+    configuration.setLong("hbase.zookeeper.property.request.timeout", 5_000);
+    assertEquals(1_000, ZookeeperClusterId.discoveryClientConfiguration(configuration)
+        .getLong(ZKClientConfig.ZOOKEEPER_REQUEST_TIMEOUT, 0));
   }
 
   @Test
