@@ -208,11 +208,13 @@ class RuntimeServerTest {
   @Test
   void reportsIdentityActivationFailureAsBothStageAndSafeReason() {
     var startup = M3TableGroupRuntimeStartupFixture.startup(
-        new BackendIdentityException(BackendIdentityException.Reason.TIMEOUT));
+        new BackendIdentityException(BackendIdentityException.Reason.INSUFFICIENT_PERMISSION));
     String diagnostic = RuntimeServer.failureDiagnostic(new IOException("sensitive", startup));
 
-    assertTrue(diagnostic.contains("startup_failure=ACTIVATION"), diagnostic);
-    assertTrue(diagnostic.contains("identity_reason=TIMEOUT"), diagnostic);
+    assertEquals("category=io exception=IOException cause=BackendIdentityException"
+        + " identity_reason=INSUFFICIENT_PERMISSION startup_failure=ACTIVATION", diagnostic);
+    assertEquals("ACTIVATION", diagnosticToken(diagnostic, "startup_failure"));
+    assertEquals("INSUFFICIENT_PERMISSION", diagnosticToken(diagnostic, "identity_reason"));
     assertFalse(diagnostic.contains("sensitive"), diagnostic);
   }
 
@@ -226,8 +228,10 @@ class RuntimeServerTest {
                 new BackendIdentityException(BackendIdentityException.Reason.TIMEOUT))));
     String diagnostic = RuntimeServer.failureDiagnostic(new IOException("outer-sensitive", startup));
 
-    assertTrue(diagnostic.contains("startup_failure=ACTIVATION_TIMEOUT"), diagnostic);
-    assertTrue(diagnostic.contains("identity_reason=TIMEOUT"), diagnostic);
+    assertEquals("category=io exception=IOException cause=BackendIdentityException"
+        + " identity_reason=TIMEOUT startup_failure=ACTIVATION_TIMEOUT", diagnostic);
+    assertEquals("ACTIVATION_TIMEOUT", diagnosticToken(diagnostic, "startup_failure"));
+    assertEquals("TIMEOUT", diagnosticToken(diagnostic, "identity_reason"));
     assertFalse(diagnostic.contains("sensitive"), diagnostic);
   }
 
@@ -242,6 +246,14 @@ class RuntimeServerTest {
 
     assertTrue(diagnostic.contains("cause=RuntimeException"), diagnostic);
     assertFalse(diagnostic.contains(sensitive), diagnostic);
+  }
+
+  private static String diagnosticToken(String diagnostic, String key) {
+    String prefix = key + "=";
+    for (String token : diagnostic.split(" ")) {
+      if (token.startsWith(prefix)) return token.substring(prefix.length());
+    }
+    throw new AssertionError("missing diagnostic token " + key + " in: " + diagnostic);
   }
 
   private ObjectNode example() throws Exception {
