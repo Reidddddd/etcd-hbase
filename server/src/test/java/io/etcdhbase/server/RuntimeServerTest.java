@@ -244,6 +244,47 @@ class RuntimeServerTest {
     assertFalse(diagnostic.contains(sensitive), diagnostic);
   }
 
+  @Test
+  void reportsOnlyTheStableDeploymentBindingReason() {
+    var binding = new DeploymentBindingLifecycleException(
+        DeploymentBindingLifecycleException.Reason.IDENTITY_MISMATCH,
+        new IllegalStateException("credential-secret"));
+    String diagnostic = RuntimeServer.failureDiagnostic(
+        new IOException(
+            "config-path",
+            new ExecutionException(
+                "backend-host",
+                new IllegalArgumentException("outer-config", binding))));
+    assertTrue(diagnostic.contains("binding_reason=IDENTITY_MISMATCH"), diagnostic);
+    assertFalse(diagnostic.contains("credential-secret"), diagnostic);
+    assertFalse(diagnostic.contains("config-path"), diagnostic);
+    assertFalse(diagnostic.contains("backend-host"), diagnostic);
+  }
+
+  @Test
+  void deploymentBindingReasonStopsAtCyclesAndDepthLimit() {
+    String cyclic = RuntimeServer.failureDiagnostic(causeCycle());
+    assertFalse(cyclic.contains("binding_reason="), cyclic);
+    assertFalse(cyclic.contains("sensitive"), cyclic);
+
+    Throwable beyondBound = new DeploymentBindingLifecycleException(
+        DeploymentBindingLifecycleException.Reason.IDENTITY_MISMATCH,
+        new IllegalStateException("credential-secret"));
+    for (int depth = 0; depth < 8; depth++) {
+      beyondBound = new IOException("wrapper-" + depth, beyondBound);
+    }
+    String diagnostic = RuntimeServer.failureDiagnostic(beyondBound);
+    assertFalse(diagnostic.contains("binding_reason="), diagnostic);
+    assertFalse(diagnostic.contains("credential-secret"), diagnostic);
+  }
+
+  private static RuntimeException causeCycle() {
+    var first = new RuntimeException("first-sensitive");
+    var second = new RuntimeException("second-sensitive", first);
+    first.initCause(second);
+    return second;
+  }
+
   private ObjectNode example() throws Exception {
     return (ObjectNode)
         mapper.readTree(Files.readAllBytes(Path.of("../config/examples/j06/server.json")));
