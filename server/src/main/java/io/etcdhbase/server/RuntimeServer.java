@@ -15,6 +15,7 @@ import io.etcdhbase.server.config.RuntimeConfigurationLoader;
 import io.etcdhbase.server.config.RuntimeConfigurationValidator;
 import io.etcdhbase.server.commit.M3TableGroupRuntime;
 import io.etcdhbase.server.observability.RequestMetrics;
+import io.etcdhbase.spi.identity.BackendIdentityException;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -492,9 +493,46 @@ public final class RuntimeServer implements AutoCloseable {
       return 2;
     } catch (IOException | InterruptedException | RuntimeException failure) {
       if (failure instanceof InterruptedException) Thread.currentThread().interrupt();
-      System.err.println("runtime server failed");
+      System.err.println("runtime server failed " + failureDiagnostic(failure));
       return 1;
     }
+  }
+
+  static String failureDiagnostic(Throwable failure) {
+    Throwable cause = failureCause(failure);
+    return "category=" + failureCategory(failure)
+        + " exception=" + failure.getClass().getSimpleName()
+        + " cause=" + cause.getClass().getSimpleName()
+        + identityReason(cause)
+        + startupFailure(failure);
+  }
+
+  private static String startupFailure(Throwable failure) {
+    var startup = FailureCauseChain.find(failure, M3TableGroupRuntime.StartupException.class);
+    if (startup == null) return "";
+    return " startup_failure=" + startup.reason();
+  }
+
+  private static String identityReason(Throwable failure) {
+    return failure instanceof BackendIdentityException identity
+        ? " identity_reason=" + identity.reason()
+        : "";
+  }
+
+  private static Throwable failureCause(Throwable failure) {
+    return FailureCauseChain.deepest(failure);
+  }
+
+  private static String failureCategory(Throwable failure) {
+    if (failure instanceof M3TableGroupRuntime.StartupException) {
+      return "startup";
+    }
+    if (failure instanceof java.util.concurrent.CompletionException
+        || failure instanceof java.util.concurrent.ExecutionException) {
+      return "completion";
+    }
+    if (failure instanceof IOException) return "io";
+    return "runtime";
   }
 
   public static void main(String[] arguments) {
