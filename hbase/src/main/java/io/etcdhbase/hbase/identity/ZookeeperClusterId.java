@@ -28,8 +28,7 @@ final class ZookeeperClusterId {
     if (!REGISTRY.equals(configuration.get("hbase.client.registry.impl", REGISTRY))) {
       throw new IOException("HBase cluster ID discovery requires the ZooKeeper registry");
     }
-    long timeoutMillis = configuration.getLong("zookeeper.registry.async.get.timeout", 10_000);
-    if (timeoutMillis <= 0) throw new IOException("invalid ZooKeeper registry timeout");
+    long timeoutMillis = discoveryTimeoutMillis(configuration);
     String quorum = ZKConfig.getClientZKQuorumServersString(configuration);
     if (quorum == null) quorum = ZKConfig.getZKQuorumServersString(configuration);
     int sessionTimeout = configuration.getInt(HConstants.ZK_SESSION_TIMEOUT,
