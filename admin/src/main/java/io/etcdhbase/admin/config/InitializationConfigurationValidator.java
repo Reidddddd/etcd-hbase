@@ -41,7 +41,12 @@ public final class InitializationConfigurationValidator {
           RecordCategory.MANIFEST,
           RecordCategory.SNAPSHOT_PIN);
   private static final Set<RecordCategory> OPTIONAL_SYSTEM_CATEGORIES =
-      EnumSet.of(RecordCategory.RESULT, RecordCategory.COMPACTION);
+      EnumSet.of(
+          RecordCategory.RESULT,
+          RecordCategory.DEPLOYMENT_BINDING,
+          RecordCategory.MEMBER_DIRECTORY_ROOT,
+          RecordCategory.MEMBER_DIRECTORY_PAGE,
+          RecordCategory.COMPACTION);
 
   private InitializationConfigurationValidator() {}
 
@@ -134,10 +139,10 @@ public final class InitializationConfigurationValidator {
   private static Set<String> validateGroupTables(TableGroup group, SaltProfile salt) {
     validateTable(group.systemTable(), salt);
     Set<RecordCategory> categories = categorySet(group.systemTable().recordCategories());
-    Set<RecordCategory> supported = EnumSet.copyOf(SYSTEM_CATEGORIES);
-    supported.addAll(OPTIONAL_SYSTEM_CATEGORIES);
+    Set<RecordCategory> allowed = EnumSet.copyOf(SYSTEM_CATEGORIES);
+    allowed.addAll(OPTIONAL_SYSTEM_CATEGORIES);
     require(
-        categories.containsAll(SYSTEM_CATEGORIES) && supported.containsAll(categories),
+        categories.containsAll(SYSTEM_CATEGORIES) && allowed.containsAll(categories),
         "system table must cover the system record categories");
     require(group.historyCandidates().size() == 2, "both history layout candidates are required");
     Set<HistoryLayout> layouts = EnumSet.noneOf(HistoryLayout.class);
