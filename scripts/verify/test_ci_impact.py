@@ -482,6 +482,7 @@ class M5TestImpactSelectionTest(unittest.TestCase):
         self.assertEqual(CI_IMPACT.STAGE_TASKS["m5"], selection["tasks"]["m5"])
 
 class FocusedSelectionTest(unittest.TestCase):
+    WATCH_STORAGE_AUDIT_FIXTURE_DIGEST = "9fd261cf67d8bb852f8ec56d0ac253aa573f537e29d45b52d7e81a56c6d9c8ac"
     SERVER_TESTS = "server/src/test/java/io/etcdhbase/server"
     OWNER_IMPLEMENTATION = "server/src/main/java/io/etcdhbase/server/commit/OwnerForwardingRuntime.java"
     OWNER_CONTRACT = "core/src/main/java/io/etcdhbase/core/commit/OwnerForwarding.java"
@@ -702,14 +703,21 @@ class FocusedSelectionTest(unittest.TestCase):
             "M4LeaseBindingRpcIT": ("m4", ["J41"]),
             "M4LeaseKeepAliveRpcIT": ("m4", ["J42", "J43"]),
             "M4LeaseRevokeRpcIT": ("m4", ["J43"]),
+            "M3CacheOversizeIT": ("j36-proof", []),
+            "M3CacheProcessIT": ("j36-proof", []),
+            "M3CacheProofIT": ("j36-proof", []),
+            "M3CacheRuntimeIT": ("j36-proof", []),
             "M4WatchRpcIT": ("m4", ["J46", "J47"]),
+            "commit/J47WatchReplayGcIT": ("m4", ["J47"]),
         }
         for name, (group, tasks) in suites.items():
             with self.subTest(suite=name):
                 path = f"{self.SERVER_TESTS}/{name}.java"
                 selection = self.candidate([path])
                 self.assertEqual([group], selection["groups"])
-                self.assertEqual(tasks, selection["tasks"][group])
+                self.assertEqual(tasks, selection["tasks"].get(group, []))
+                self.assertEqual([f"{group}/{task}" for task in tasks] or [group],
+                                 selection["changed_path_decisions"][0]["checks"])
                 self.assertNotIn("focused_tests", selection)
                 self.assertEqual([], selection["stage_tests"])
                 # Keep the broad fallback if a test starts supplying another suite.
@@ -724,10 +732,13 @@ class FocusedSelectionTest(unittest.TestCase):
         ]
         for consumer in consumer_files:
             content = consumer.read_text(encoding="utf-8")
-            for suite in EXACT_STAGE_TEST_TASKS:
+            for suite, (group, _) in EXACT_STAGE_TEST_TASKS.items():
                 name = suite.rsplit(".", 1)[-1]
                 matches = re.findall(rf"\b{name}\b", content)
-                expected = 1 if name == "M4WatchRpcIT" and consumer == ROOT / "scripts/verify/m4.sh" else 0
+                expected = int(
+                    (name == "M4WatchRpcIT" and consumer == ROOT / "scripts/verify/m4.sh")
+                    or (group == "j36-proof" and consumer == ROOT / "scripts/verify/j36-proof.sh")
+                )
                 self.assertEqual(expected, len(matches), str(consumer))
 
     def test_shared_m3_integration_tests_keep_full_scope(self):
@@ -1012,21 +1023,55 @@ class FocusedSelectionTest(unittest.TestCase):
             workflow = root / ".github/workflows/ci.yml"
             storage = root / "hbase/pom.xml"
             fragmenter = root / CI_IMPACT.WATCH_FRAGMENTER
-            for file in (workflow, storage, fragmenter):
-                file.parent.mkdir(parents=True, exist_ok=True)
-            workflow.write_bytes((ROOT / ".github/workflows/ci.yml").read_bytes())
+            workflow.parent.mkdir(parents=True, exist_ok=True)
+            workflow.write_text(textwrap.dedent("""\
+                name: fixed watch audit fixture
+                jobs:
+                  j10:
+                    uses: ./.github/workflows/j10.yml
+                  j11:
+                    uses: ./.github/workflows/j11.yml
+                  j24:
+                    uses: ./.github/workflows/j24.yml
+                  m1:
+                    uses: ./.github/workflows/m1.yml
+                """), encoding="utf-8")
+            for path in CI_IMPACT.WATCH_STORAGE_INPUTS:
+                target = root / path
+                if path in {".mvn", "build", "config", "spi", "core", "hbase", "testkit",
+                            ".github/actions", "scripts/dev"} or any(
+                        other.startswith(path.rstrip("/") + "/")
+                       for other in CI_IMPACT.WATCH_STORAGE_INPUTS):
+                    target.mkdir(parents=True, exist_ok=True)
+                    (target / "fixture.txt").write_text(f"fixed audit fixture: {path}\n", encoding="utf-8")
+                else:
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_text(f"fixed audit fixture: {path}\n", encoding="utf-8")
+            storage.parent.mkdir(parents=True, exist_ok=True)
             storage.write_text("<project/>\n", encoding="utf-8")
+            fragmenter.parent.mkdir(parents=True, exist_ok=True)
             fragmenter.write_text("final class WatchResponseFragmenter {}\n", encoding="utf-8")
             self.git(root, "add", ".")
             self.git(root, "commit", "--quiet", "-m", "audited inputs")
             audit = self.git(root, "rev-parse", "HEAD")
 
-            for drift in (False, True):
-                with self.subTest(drift=drift), patch.object(CI_IMPACT, "WATCH_STORAGE_AUDIT", audit):
+            digest = CI_IMPACT.watch_storage_audit_digest(root)
+            self.assertEqual(self.WATCH_STORAGE_AUDIT_FIXTURE_DIGEST, digest)
+
+            for drift in (None, "storage", "workflow"):
+                with self.subTest(drift=drift), patch.object(
+                        CI_IMPACT, "WATCH_STORAGE_AUDIT", self.WATCH_STORAGE_AUDIT_FIXTURE_DIGEST):
                     self.git(root, "switch", "--detach", "--quiet", audit)
-                    if drift:
+                    self.assertTrue(CI_IMPACT.watch_storage_audit_matches(root))
+                    if drift == "storage":
                         storage.write_text("<project><!-- new input --></project>\n", encoding="utf-8")
                         self.git(root, "commit", "--quiet", "-am", "advance audited storage input")
+                    if drift == "workflow":
+                        content = workflow.read_text(encoding="utf-8")
+                        workflow.write_text(content.replace("  j24:\n", "  j24:\n    # audited job changed\n", 1),
+                                            encoding="utf-8")
+                        self.git(root, "commit", "--quiet", "-am", "change audited workflow job")
+                    self.assertEqual(not drift, CI_IMPACT.watch_storage_audit_matches(root))
                     base = self.git(root, "rev-parse", "HEAD")
                     fragmenter.write_text("final class WatchResponseFragmenter { int limit; }\n",
                                           encoding="utf-8")
@@ -1038,7 +1083,7 @@ class FocusedSelectionTest(unittest.TestCase):
                     expected = set(CI_IMPACT.WORKFLOW_GROUPS)
                     if not drift:
                         expected -= CI_IMPACT.WATCH_STORAGE_GROUPS
-                    self.assertEqual(drift, selection["full"])
+                    self.assertEqual(bool(drift), selection["full"])
                     self.assertEqual(expected, set(selection["groups"]))
 
     def test_watch_rpc_it_leaves_unit_tests_to_both_required_tasks(self):
@@ -2031,6 +2076,27 @@ class UnitTestProviderTest(unittest.TestCase):
                 if stage == "m4":
                     self.assertEqual(task == "J45",
                                      "io.etcdhbase.server.commit.WatchGoInteropTest" in selected)
+
+    def test_early_tasks_select_only_report_units_with_an_equivalent_provider(self):
+        cases = (
+            ("j03", {"j03-wire"}, 1),
+            ("j04", {"j04-hbase-local"}, 6),
+            ("j06", {"j03-wire", "j04-hbase-local"}, 7),
+            ("j08", set(), 7),
+            ("j23", {"j23-review-local"}, 4),
+            ("j24", {"j24-hbase-local"}, 4),
+        )
+        for stage, profiles, count in cases:
+            with self.subTest(stage=stage):
+                task = stage.upper()
+                for provider in ("j09", "shared-unit-tests"):
+                    selected = specialized_units.select_units(ROOT, stage, task, profiles, provider)
+                    self.assertEqual(count, len(selected))
+                    if stage == "j03":
+                        self.assertEqual(["!*"], selected)
+                self.assertEqual([], specialized_units.select_units(ROOT, stage, task, profiles, "none"))
+                self.assertEqual([], specialized_units.select_units(
+                    ROOT, stage, task, profiles | {"unknown"}, "shared-unit-tests"))
 
     def test_j05_preserves_the_report_units_only_with_complete_provider(self):
         from ci_specialized_units import J05_REQUIRED_UNITS, select_units

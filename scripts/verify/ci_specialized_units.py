@@ -11,6 +11,15 @@ from ci_test_index import MAVEN_XML, maven_modules
 
 ROOT = Path(__file__).resolve().parents[2]
 
+J04_REQUIRED_UNITS = frozenset({
+    "io.etcdhbase.hbase.identity.HBaseBackendIdentityProviderTest",
+    "io.etcdhbase.hbase.identity.KerberosUserContextTest",
+    "io.etcdhbase.hbase.identity.DelegationTokenUserTest",
+    "io.etcdhbase.hbase.identity.DigestPasswordUserTest",
+    "io.etcdhbase.hbase.identity.HBaseAuthenticationProvidersTest",
+    "io.etcdhbase.hbase.identity.HBaseAccessVerifiersTest",
+})
+
 J05_REQUIRED_UNITS = frozenset({
     "io.etcdhbase.spi.salt.HashSaltStrategyTest",
     "io.etcdhbase.admin.config.InitializationConfigurationLoaderTest",
@@ -19,6 +28,31 @@ J05_REQUIRED_UNITS = frozenset({
     "io.etcdhbase.admin.HBaseOperationAwaiterTest",
     "io.etcdhbase.admin.InitializeTablesCommandTest",
 })
+
+
+J23_REQUIRED_UNITS = frozenset({
+    "io.etcdhbase.core.commit.CommitPublisherTest",
+    "io.etcdhbase.core.commit.CommitOutcomeResolverTest",
+    "io.etcdhbase.server.commit.BoundedPublicationHandoffTest",
+    "io.etcdhbase.hbase.codec.CommitDecisionMessagesTest",
+})
+
+J24_REQUIRED_UNITS = frozenset({
+    "io.etcdhbase.core.commit.CommitFinalizationServiceTest",
+    "io.etcdhbase.core.commit.CommitPublisherTest",
+    "io.etcdhbase.hbase.storage.HBaseCommitControlStoreCompletionTest",
+    "io.etcdhbase.hbase.storage.HBaseMaterializationStoreTest",
+})
+
+EARLY_TASK_PROFILES = {
+    ("j03", "J03"): {"j03-wire"},
+    ("j04", "J04"): {"j04-hbase-local"},
+    ("j05", "J05"): {"j05-hbase-local"},
+    ("j06", "J06"): {"j03-wire", "j04-hbase-local"},
+    ("j08", "J08"): set(),
+    ("j23", "J23"): {"j23-review-local"},
+    ("j24", "J24"): {"j24-hbase-local"},
+}
 
 
 def profile_only_configures_failsafe(profile: ET.Element) -> bool:
@@ -65,9 +99,19 @@ def equivalent_unit_profiles(root: Path, profiles: set[str]) -> bool:
 
 
 def required_units(root: Path, stage: str, task: str) -> set[str]:
+    if stage == "j03":
+        return set()
+    if stage == "j04":
+        return set(J04_REQUIRED_UNITS)
     if stage == "j05":
         return set(J05_REQUIRED_UNITS)
+    if stage == "j23":
+        return set(J23_REQUIRED_UNITS)
+    if stage == "j24":
+        return set(J24_REQUIRED_UNITS)
     report = runpy.run_path(str(root / "scripts/verify" / f"{stage}-report.py"))
+    if stage in {"j06", "j08"}:
+        return set(report["REQUIRED_UNITS"])
     if stage == "m3":
         return set(report["RUN_TASKS"][task]["units"] or ())
     registry = report["load_registry"](root / "testkit/cases/m4-cases.json")
@@ -79,14 +123,14 @@ def select_units(root: Path, stage: str, task: str, profiles: set[str], provider
     if provider not in {"j09", "shared-unit-tests"}:
         return []
     supported = {
-        "j05": {"J05"},
         "m3": {"J28.2", "J30", "J31", "J32", "J33", "J34", "J35"},
         "m4": {"J40", "J41", "J42", "J43", "J44", "J45"},
     }
-    if task not in supported.get(stage, set()):
+    early_profiles = EARLY_TASK_PROFILES.get((stage, task))
+    if early_profiles is None and task not in supported.get(stage, set()):
         return []
-    if task == "J05":
-        expected = {"j05-hbase-local"}
+    if early_profiles is not None:
+        expected = early_profiles
     elif task == "J28.2":
         expected = {"m3-j28-history-public"}
     elif task == "J30":
@@ -98,8 +142,8 @@ def select_units(root: Path, stage: str, task: str, profiles: set[str], provider
     if provider == "j09" and not equivalent_unit_profiles(root, {"m0-public"}):
         return []
     units = required_units(root, stage, task)
-    if task == "J30" and not units:
-        # J30's evidence only requires Failsafe. Surefire's exclusion keeps
+    if task in {"J03", "J30"} and not units:
+        # J03/J30 evidence only requires Failsafe. Surefire's exclusion keeps
         # test compilation and Failsafe execution active in the same reactor.
         return ["!*"]
     if not units or not all(re.fullmatch(r"(?:[\w$]+\.)+[\w$]+", suite) for suite in units):
@@ -109,12 +153,12 @@ def select_units(root: Path, stage: str, task: str, profiles: set[str], provider
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("stage", choices=("j05", "m3", "m4"))
+    parser.add_argument("stage", choices=("j03", "j04", "j05", "j06", "j08", "j23", "j24", "m3", "m4"))
     parser.add_argument("task")
     parser.add_argument("profiles")
     parser.add_argument("provider")
     args = parser.parse_args()
-    print(",".join(select_units(ROOT, args.stage, args.task, set(args.profiles.split(",")), args.provider)))
+    print(",".join(select_units(ROOT, args.stage, args.task, set(args.profiles.split(",")) if args.profiles else set(), args.provider)))
 
 
 if __name__ == "__main__":
