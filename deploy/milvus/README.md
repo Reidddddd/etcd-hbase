@@ -43,3 +43,30 @@ python3 -B scripts/verify/m6/j60_smoke.py --apply \
 The runner requires J55 status `ACTIVE`, no in-flight J51 `configuration_update` when auth is enabled, an empty etcd table group, a reachable Kafka broker and labeled temporary namespaces. It applies the egress policy beside etcd-hbase, checks all egress policies selecting the runtime Pods, installs the chart in the Milvus namespace, waits for MixCoord and Proxy, and runs `CreateCollection → Insert(100 rows) → Flush → CreateIndex → Load → Search → DropCollection`. On exit, the runner retries collection cleanup after an interrupted operation and removes the policy even if the apply result was uncertain. It assigns Milvus a unique Kafka channel prefix and verifies that the smoke creates topics under that prefix. After the release stops, it deletes only the observed topics in that prefix and confirms their removal. The Kafka account needs list and delete access for the smoke topics. Evidence is written mode `0600` to `evidence-J60.1.json`; cleanup failures fail the run.
 
 The report binds the manifest digest and source commit. `not_covered` always lists multi-replica failover, HA leadership, CDC, TSO fault recovery, cache behavior and complete consumer coverage. A successful offline run or this early smoke does not establish full L3 compatibility, J60.2 acceptance, production readiness, or M6 completion.
+
+## J60.2 正式接入预检
+
+`values-formal-template.yaml` 定义三副本 etcd-hbase、TLS、认证和 J67 就绪探针的公开示例。预检校验配置和环境清单的绑定关系，示例摘要只供离线检查使用。
+
+```sh
+python3 -B scripts/verify/m6/j60_formal.py --values deploy/milvus/values-formal-template.yaml \
+  --manifest config/examples/m6/formal-manifest.example.json
+```
+
+正式 profile 通过锁定的 Milvus 5.0.30 Chart 渲染为 MixCoord、Proxy、DataNode、QueryNode 和 StreamingNode，并为每个部署注入 J67 initContainer。MixCoord 承载协调逻辑，后续场景仍须验证真实组件注册。以下命令只渲染 Deployment 和配置。
+
+```sh
+python3 -B scripts/verify/m6/j60_formal.py --render-chart \
+  --chart /path/to/milvus-5.0.30.tgz --milvus-namespace temporary-milvus
+```
+
+正式冷启动前，先在运行 etcd-hbase 的服务命名空间安装 J60.1 NetworkPolicy：
+
+```sh
+kubectl --context <temporary-context> --namespace <service-namespace> \
+  apply -f deploy/milvus/k8s/networkpolicy-no-kafka-egress.yaml
+kubectl --context <temporary-context> --namespace <service-namespace> \
+  get networkpolicy etcd-hbase-no-kafka-egress -o yaml
+```
+
+NetworkPolicy 必须位于 etcd-hbase Pod 所在的服务命名空间。J60.2 `--apply` 会对策略做 server-side dry-run，并确认该命名空间中已安装的策略与 J60.1 文件匹配。校验使用每个实际运行的 etcd-hbase Pod 的完整标签，检查所有选中该 Pod 的 egress 策略。该步骤只校验已安装的策略。策略缺失或内容不匹配时，运行会在安装 Milvus release 前失败。准备好策略后，真实冷启动还需要独立隔离环境、可追溯的 J59 制品，以及配置好的 Kafka 管理 CLI。`--apply` 在冷启动前确认随机主题前缀为空，卸载本次 Helm release 后只清理已观察到的本次运行主题。J67 initContainer 在每次探测前检查实际 `etcdctl` 二进制版本必须为 v3.5.23。
