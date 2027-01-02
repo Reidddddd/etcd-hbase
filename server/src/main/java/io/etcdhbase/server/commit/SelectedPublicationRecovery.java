@@ -78,6 +78,13 @@ final class SelectedPublicationRecovery {
       if (state.publication().isEmpty()) return CompletableFuture.completedFuture(null);
       PublicationSlot slot = state.publication().orElseThrow();
       if (!activeOwner(state, slot, owner, clock)) return rejected("owner_fence");
+      if (LOG.isDebugEnabled()) {
+        UUID expected = BackupWriterTicketWork.ticketIdForInvocation(slot.invocationId());
+        boolean present = state.backupWriterTickets().stream()
+            .anyMatch(ticket -> ticket.ticketId().equals(expected));
+        LOG.debug("selected publication recovery format_version={} ticket_present={}",
+            state.formatVersion(), present);
+      }
       return invocations.read(slot.invocationId(), scope).thenCompose(stored ->
           resumeBinding(control, finalizer, owner, slot, stored, scope));
     });
@@ -216,14 +223,22 @@ final class SelectedPublicationRecovery {
     return control.read(scope).thenApply(found -> {
       CommitState state = found.orElseThrow(
           () -> new IllegalStateException("authoritative M2 control state disappeared")).state();
-      if (state.ownerEpoch() != owner.epoch()
-          || state.ownerInstance().filter(owner.instance()::equals).isEmpty()
-          || state.publication().isPresent()
-          || state.publishedSequence() < selected.sequence()
-          || state.finalizedSequence() < selected.sequence()
-          || state.publishedRevision() < selected.revision()
-          || state.finalizedRevision() < selected.revision()) {
-        LOG.debug("selected publication recovery rejected phase=finalized_control");
+      boolean epochMatches = state.ownerEpoch() == owner.epoch();
+      boolean instanceMatches = state.ownerInstance().filter(owner.instance()::equals).isPresent();
+      boolean publicationPresent = state.publication().isPresent();
+      boolean publishedSequenceReady = state.publishedSequence() >= selected.sequence();
+      boolean finalizedSequenceReady = state.finalizedSequence() >= selected.sequence();
+      boolean publishedRevisionReady = state.publishedRevision() >= selected.revision();
+      boolean finalizedRevisionReady = state.finalizedRevision() >= selected.revision();
+      if (!epochMatches || !instanceMatches || publicationPresent
+          || !publishedSequenceReady || !finalizedSequenceReady
+          || !publishedRevisionReady || !finalizedRevisionReady) {
+        LOG.debug("selected publication recovery rejected phase=finalized_control"
+                + " epoch_matches={} instance_matches={} publication_present={}"
+                + " published_sequence_ok={} finalized_sequence_ok={}"
+                + " published_revision_ok={} finalized_revision_ok={}",
+            epochMatches, instanceMatches, publicationPresent, publishedSequenceReady,
+            finalizedSequenceReady, publishedRevisionReady, finalizedRevisionReady);
         throw new java.util.concurrent.CompletionException(
             new BackendFailure(BackendFailure.Category.UNAVAILABLE));
       }
